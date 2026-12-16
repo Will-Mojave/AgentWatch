@@ -342,39 +342,27 @@ def _window_candidates(pids):
 
 
 def _bring_to_front(h):
-    """把窗口切到前台。点击面板时 AgentWatch 自己是前台进程，正常可用；
-    后台线程等待启动时再配合 AttachThreadInput / SwitchToThisWindow 兜底。"""
+    """把窗口切到前台。不挂接目标应用线程的输入队列：AttachThreadInput 会让两个进程
+    共享输入状态，恢复隐藏/最小化的 Electron 窗口时可能让页面失去响应或假死。
+    点击面板时 AgentWatch 是当前前台进程，直接 BringWindowToTop + SetForegroundWindow
+    即可生效；只有失败时才临时挂接「当前前台线程」（不碰目标线程）兜底。"""
     try:
-        if user32.GetForegroundWindow() == h:
-            return True
-        cur = kernel32.GetCurrentThreadId()
-        fg = user32.GetForegroundWindow()
-        tids = []
-        if fg:
-            t = user32.GetWindowThreadProcessId(fg, None)
-            if t and t != cur:
-                tids.append(t)
-        t = user32.GetWindowThreadProcessId(h, None)
-        if t and t != cur and t not in tids:
-            tids.append(t)
-        attached = []
-        for tid in tids:
-            try:
-                if user32.AttachThreadInput(cur, tid, True):
-                    attached.append(tid)
-            except Exception:
-                pass
-        try:
+        for _ in range(3):
             user32.BringWindowToTop(h)
             user32.SetForegroundWindow(h)
-            if user32.GetForegroundWindow() != h:
-                user32.SwitchToThisWindow(h, True)
-        finally:
-            for tid in attached:
+            if user32.GetForegroundWindow() == h:
+                return True
+            time.sleep(0.05)
+        cur = kernel32.GetCurrentThreadId()
+        fg = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        if fg_tid and fg_tid != cur:
+            if user32.AttachThreadInput(cur, fg_tid, True):
                 try:
-                    user32.AttachThreadInput(cur, tid, False)
-                except Exception:
-                    pass
+                    user32.BringWindowToTop(h)
+                    user32.SetForegroundWindow(h)
+                finally:
+                    user32.AttachThreadInput(cur, fg_tid, False)
     except Exception:
         pass
     return user32.GetForegroundWindow() == h
@@ -383,20 +371,31 @@ def _bring_to_front(h):
 def focus_window(pids):
     """把属于 pids 的应用主窗口打开并最大化置前。
     覆盖三种状态：正常显示/最大化、最小化（IsIconic）、关闭到托盘被隐藏
-    （IsWindowVisible=False 但进程与窗口句柄仍在，先 SW_RESTORE 显示再最大化）。"""
+    （IsWindowVisible=False 但进程与窗口句柄仍在）。
+    隐藏/最小化的窗口先显示并还原，等应用处理完显示事件（Electron/Chromium 需要恢复
+    渲染与布局）后再最大化，避免「显示」与「最大化」紧挨着导致页面停在不可交互的半恢复状态。"""
     for h, vis, iconic, title in _window_candidates(pids):
         try:
-            for _ in range(3):
-                if not user32.IsWindowVisible(h) or user32.IsIconic(h):
-                    # SW_RESTORE 同时负责「重新显示隐藏窗口」和「还原最小化窗口」
+            shown = bool(user32.IsWindowVisible(h)) and not bool(user32.IsIconic(h))
+            if not shown:
+                if bool(user32.IsWindowVisible(h)) or bool(user32.IsIconic(h)):
+                    # 最小化（含最小化后隐藏到托盘）：RESTORE 同时负责显示与还原
                     user32.ShowWindow(h, SW_RESTORE)
-                    time.sleep(0.06)   # 状态切换是异步的，等窗口真正还原
-                user32.ShowWindow(h, SW_MAXIMIZE)   # 从面板打开一律最大化
-                if user32.IsWindowVisible(h) and not user32.IsIconic(h):
-                    _bring_to_front(h)
-                    return True
-                time.sleep(0.08)
-            _bring_to_front(h)
+                else:
+                    # 单纯隐藏：SW_SHOW 保留原来的窗口状态（若原本最大化则直接最大化显示）
+                    user32.ShowWindow(h, SW_SHOW)
+                time.sleep(0.20)   # 给应用足够时间处理显示/还原、恢复渲染
+                if not user32.IsWindowVisible(h):
+                    user32.ShowWindow(h, SW_SHOW)
+                    time.sleep(0.15)
+                if user32.IsIconic(h):
+                    user32.ShowWindow(h, SW_RESTORE)
+                    time.sleep(0.15)
+            user32.ShowWindow(h, SW_MAXIMIZE)   # 从面板打开一律最大化
+            time.sleep(0.08)
+            if user32.IsWindowVisible(h) and not user32.IsIconic(h):
+                _bring_to_front(h)
+                return True
         except Exception:
             continue
     return False

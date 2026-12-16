@@ -320,11 +320,11 @@ stateDiagram-v2
 - `EnumWindows` 枚举属于该应用所有 PID 的**顶层窗口**，不要求 `IsWindowVisible`：关闭到托盘的应用只是把主窗口 `SW_HIDE`（或 Electron 的 `win.hide()`）了，进程、窗口句柄、标题都还在；旧实现只接受可见窗口，所以关闭到托盘后点不开。实测该状态下窗口 `vis=0 icon=0 zoom=1`，矩形仍保留原位置。
 - 排除 owned 窗口（`GetWindow(hwnd, GW_OWNER) != 0`，如 Grok Bot 的 `Sand`、`Grok Bot Point and Chat` 等辅助窗）、`WS_EX_TOOLWINDOW` 工具窗、过小窗口；**最小化窗口的矩形在 `(-32000, -32000)` 且尺寸只有图标大小（典型 353×56）**，所以尺寸过滤对 `IsIconic` 的窗口跳过，否则最小化窗口会被误删；隐藏且无标题的窗口也排除。
 - 候选按 `(可见, 有标题, 是否最小化, 尺寸)` 排序：可见优先；都隐藏时「最小化」标记与大尺寸帮助选中真正的主窗口而不是隐藏辅助窗（例如 Tk 的 `TtkMonitorWindow`）。
-- 命中后依次 `ShowWindow`：隐藏或最小化时先 `SW_RESTORE`（同时负责「重新显示隐藏窗口」和「还原最小化窗口」），等 60 ms 让异步状态生效，再 `SW_MAXIMIZE`；随后 `BringWindowToTop` + `SetForegroundWindow` 置前，必要时 `AttachThreadInput` 到前台窗口线程并用 `SwitchToThisWindow` 兜底；最多重试 3 次。
+- 命中后依次 `ShowWindow`：已显示且非最小化的窗口直接 `SW_MAXIMIZE`；最小化（含最小化后隐藏）先 `SW_RESTORE`，单纯隐藏用 `SW_SHOW`，**等 200 ms 让应用处理完显示/还原、恢复渲染**，再 `SW_MAXIMIZE` 并等 80 ms 确认状态（避免「显示」与「最大化」紧挨着导致 Electron/Chromium 页面停在半恢复的假死状态）。置前只用 `BringWindowToTop` + `SetForegroundWindow`（失败时短暂重试），**不再对目标应用线程调用 `AttachThreadInput`**（跨进程共享输入队列会让隐藏窗口恢复后的页面失去响应）；仅在直接置前失败时临时挂接当前前台线程兜底。
 
 **B. 窗口不在（后台已彻底关闭，或只剩托盘进程没有窗口）：启动 → 等窗口 → 最大化**
 
-- 找到窗口时的恢复在 UI 线程同步完成（毫秒级、无等待）；找不到窗口时启动守护线程 `_wake_worker` 并立即返回，面板不会卡住。同一应用同时只允许一个唤醒线程，启动过程中重复点击不会重复启动。
+- 找到窗口时的恢复在 UI 线程同步完成（已显示的窗口毫秒级；隐藏/最小化窗口约 0.3~0.4 秒用于等待应用恢复渲染）；找不到窗口时启动守护线程 `_wake_worker` 并立即返回，面板不会卡住。同一应用同时只允许一个唤醒线程，启动过程中重复点击不会重复启动。
 - 若上次采样仍有该应用的进程（托盘进程、正在启动），先轮询 `live_pids()` 等 2 秒看窗口是否出现；否则调用 `launch_app(key)`：
   - 先试常见安装路径的 exe（`%ProgramFiles%\WorkBuddy\WorkBuddy.exe`、`%ProgramFiles%\Grok Bot\Grok Bot.exe`、`%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe` 等）；
   - 再读注册表 `App Paths` 与卸载项的 `DisplayIcon`，按 exe 文件名找到实际安装位置（例如本机 Cursor 装在 `D:\Program Files\cursor\Cursor.exe`，静态路径找不到也能启动）；
