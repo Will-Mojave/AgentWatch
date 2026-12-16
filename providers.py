@@ -4,7 +4,9 @@ AgentWatch 数据采集层。
 
 为每个被监控的应用提供一个 Provider：
   - WorkBuddy  : 解析 ~/.workbuddy/projects/**/*.jsonl 会话事件流
-  - ChatGPT    : 解析 ~/.codex/sessions/**/rollout-*.jsonl 的 task_started / task_complete
+  - ChatGPT    : 本地 Codex 会话读 ~/.codex/sessions/**/rollout-*.jsonl 的 task_started / task_complete；
+                 桌面端 ChatGPT 模式（新版不再写 rollout）读桌面日志里本地 Work 会话路由的起止，
+                 以及 ~/.codex/sqlite/codex.db 的 local_thread_catalog（完成时刷新标题与时间）
   - Grok Bot   : 解析 ~/AppData/Roaming/Grok Bot/sand-client-persistence/*.blob 的 entries
   - Cursor     : 无本地可读的会话状态，用进程 CPU 活动推断（忙 -> 空闲 = 可能完成）
 
@@ -17,6 +19,7 @@ import ctypes.wintypes as wt
 import json
 import os
 import re
+import sqlite3
 import time
 
 HOME = os.environ.get("AGENTWATCH_HOME") or os.path.expanduser("~")
@@ -451,6 +454,22 @@ class CodexProvider(BaseProvider):
     TAIL_BYTES = 128 * 1024
     STALE_WORKING = 900
 
+    # —— 桌面端 ChatGPT 模式（新版 26.x 起不再写 rollout）——
+    CATALOG_EVERY = 1.0      # local_thread_catalog 轮询间隔
+    FRESH_DONE = 30.0        # 会话更新时间在这以内才算"刚刚完成"
+    DONE_HOLD = 20.0         # 完成后"已完成"状态保持时长
+    CANCEL_GRACE = 5.0       # 路由已取消、等待会话目录同步的宽限
+    STALE_ROUTE = 1800.0     # 一直等不到 cancel 的会话视为过期
+    LOG_KEEP = 45 * 60       # 只盯最近修改过的桌面日志
+    LOG_RESCAN = 2.0         # 重新发现日志文件的间隔
+    LOG_TAIL = 512 * 1024    # 首次发现日志时回读的尾部字节数
+
+    _ROUTE_RE = re.compile(
+        r"(captured session route|prepared local Work session route|canceled local Work session route)"
+        r"\s+conversationId=local-chatgpt:([0-9a-fA-F\-]+)")
+    _TPP_RE = re.compile(
+        r"chatgpt_conversation_refetch_completed\b.*?conversationId=([0-9a-fA-F\-]+).*?statusAfter=(\S+)")
+
     def __init__(self):
         super().__init__()
         self.root = os.path.join(HOME, ".codex", "sessions")
@@ -459,6 +478,30 @@ class CodexProvider(BaseProvider):
         self._cache_key = None
         self._cache_parsed = None
 
+        if os.environ.get("AGENTWATCH_HOME"):
+            local = os.path.join(HOME, "AppData", "Local")
+        else:
+            local = os.environ.get("LOCALAPPDATA") or os.path.join(HOME, "AppData", "Local")
+        self.log_base = os.path.join(local, "Codex", "Logs")
+        self.catalog_path = os.path.join(HOME, ".codex", "sqlite", "codex.db")
+        self._log_state = {}         # path -> {"off": int, "partial": bytes}
+        self._log_files = []
+        self._log_mtime = 0.0
+        self._next_log_scan = 0.0
+        self._next_cat = 0.0
+        self._cat_loaded = False
+        self._cat_seen = {}          # thread_id -> source_updated_at
+        self._cat_titles = {}
+        self._cat_latest = None      # (updated_at, tid, title)
+        self._routes = {}            # 进行中的本地 Work 会话 route -> 开始时间
+        self._route_last = {}        # route -> 最近一次活跃日志时间（用于过期判断）
+        self._cancel_at = None
+        self._cancel_route = None
+        self._need_cat = False
+        self._pending_done = None
+        self._cloud_since = None
+
+    # ---- 本地 Codex rollout ----
     def _scan(self, now):
         best = None
         try:
@@ -498,52 +541,330 @@ class CodexProvider(BaseProvider):
                 return ("working", "user:%s" % ts, ts, None)
         return None
 
-    def _poll(self, now, proc):
-        events = []
-        running, _, _ = self._cpu_of(proc, self.proc_names)
-        if not running:
-            self._off()
-            return self.out(), events
+    # ---- 桌面端日志：本地 Work 会话路由的起止 ----
+    def _log_dirs(self, now):
+        out = []
+        for t in (now, now - 86400):
+            lt = time.localtime(t)
+            out.append(os.path.join(self.log_base, "%04d" % lt.tm_year,
+                                    "%02d" % lt.tm_mon, "%02d" % lt.tm_mday))
+        return out
+
+    def _refresh_log_files(self, now):
+        self._next_log_scan = now + self.LOG_RESCAN
+        found = []
+        for d in self._log_dirs(now):
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        if not (e.name.startswith("codex-desktop-") and e.name.endswith(".log")):
+                            continue
+                        try:
+                            st = e.stat()
+                        except OSError:
+                            continue
+                        if now - st.st_mtime <= self.LOG_KEEP:
+                            found.append((st.st_mtime, e.path))
+            except OSError:
+                continue
+        found.sort()
+        self._log_files = [p for _, p in found]
+        if found:
+            self._log_mtime = max(self._log_mtime, found[-1][0])
+        keep = set(self._log_files)
+        self._log_state = {k: v for k, v in self._log_state.items() if k in keep}
+
+    @staticmethod
+    def _line_ts(line, default):
+        try:
+            return _iso_to_ts(line[:24]) or default
+        except Exception:
+            return default
+
+    def _route_end(self, key, now, init):
+        if key not in self._routes:
+            return
+        self._routes.pop(key, None)
+        self._route_last.pop(key, None)
+        if not init and not self._routes:
+            self._cancel_at = now
+            self._cancel_route = key
+            self._need_cat = True
+
+    def _apply_log_line(self, line, now, init):
+        if "local-chatgpt:" not in line and "chatgpt_conversation_refetch_completed" not in line:
+            return
+        m = self._ROUTE_RE.search(line)
+        if m:
+            what, rid = m.group(1), m.group(2)
+            if what.startswith("canceled"):
+                self._route_end(rid, now, init)
+            else:
+                ts = self._line_ts(line, now)
+                self._routes[rid] = min(ts, self._routes.get(rid, ts))
+                self._route_last[rid] = max(ts, self._route_last.get(rid, ts))
+            return
+        if "chatgpt_conversation_refetch_completed" in line and "statusAfter=" in line:
+            m2 = self._TPP_RE.search(line)
+            if not m2:
+                return
+            key = "tpp:" + m2.group(1)
+            if m2.group(2).startswith("active"):
+                ts = self._line_ts(line, now)
+                self._routes.setdefault(key, ts)
+                self._route_last[key] = ts
+            else:
+                self._route_end(key, now, init)
+
+    def _read_logs(self, now):
+        if now >= self._next_log_scan or not self._log_files:
+            self._refresh_log_files(now)
+        for path in self._log_files:
+            stt = self._log_state.get(path)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if stt is None:
+                # 首次发现：回读尾部，重建此刻仍在进行中的会话
+                size = st.st_size
+                start = max(0, size - self.LOG_TAIL)
+                try:
+                    with open(path, "rb") as f:
+                        f.seek(start)
+                        chunk = f.read(size - start)
+                except OSError:
+                    continue
+                self._log_state[path] = {"off": size, "partial": b""}
+                self._log_mtime = max(self._log_mtime, st.st_mtime)
+                lines = chunk.split(b"\n")
+                if start > 0:
+                    lines = lines[1:]
+                for raw in lines:
+                    if 20 <= len(raw) <= 8192:
+                        self._apply_log_line(raw.decode("utf-8", "ignore"), now, True)
+                continue
+            if st.st_size < stt["off"]:
+                self._log_state.pop(path, None)
+                continue
+            if st.st_size > stt["off"]:
+                try:
+                    with open(path, "rb") as f:
+                        f.seek(stt["off"])
+                        chunk = f.read(st.st_size - stt["off"])
+                except OSError:
+                    continue
+                stt["off"] = st.st_size
+                self._log_mtime = max(self._log_mtime, st.st_mtime)
+                chunk = stt["partial"] + chunk
+                parts = chunk.split(b"\n")
+                stt["partial"] = parts.pop()
+                for raw in parts:
+                    if 20 <= len(raw) <= 8192:
+                        self._apply_log_line(raw.decode("utf-8", "ignore"), now, False)
+
+    # ---- 会话目录：完成时刷新 source_updated_at 与标题 ----
+    def _read_catalog(self):
+        path = self.catalog_path
+        if not os.path.exists(path):
+            return None
+        try:
+            uri = "file:%s?mode=ro" % path.replace("\\", "/").replace("?", "%3f").replace("#", "%23")
+            con = sqlite3.connect(uri, uri=True, timeout=0.05)
+            try:
+                return con.execute(
+                    "select thread_id, display_title, source_updated_at from local_thread_catalog "
+                    "where source_kind='chatgpt' order by source_updated_at desc limit 10").fetchall()
+            finally:
+                con.close()
+        except Exception:
+            return None
+
+    def _poll_catalog(self, now, force=False):
+        if not force and now < self._next_cat:
+            return None
+        self._next_cat = now + self.CATALOG_EVERY
+        rows = self._read_catalog()
+        if rows is None:
+            return None
+        first = not self._cat_loaded
+        cand = None
+        for tid, title, upd in rows:
+            if not isinstance(upd, (int, float)):
+                continue
+            t = clean_summary(title or "")
+            if t:
+                self._cat_titles[tid] = t
+            prev = self._cat_seen.get(tid)
+            if prev is None:
+                self._cat_seen[tid] = upd
+                changed = not first
+            elif upd > prev + 0.001:
+                self._cat_seen[tid] = upd
+                changed = True
+            else:
+                changed = False
+            if self._cat_latest is None or upd >= self._cat_latest[0]:
+                self._cat_latest = (upd, tid, t)
+            if changed and (now - upd) <= self.FRESH_DONE and upd <= now + 120:
+                if cand is None or upd > cand[0]:
+                    cand = (upd, tid, t)
+        self._cat_loaded = True
+        if first and self._cat_latest and not self.last_summary:
+            # 启动基线：只把最近一次会话标题当作历史摘要展示，不通知
+            self.last_summary = self._cat_latest[2] or self.last_summary
+        if cand:
+            upd, tid, t = cand
+            eid = "gpt:%s:%d" % (tid, int(round(upd * 1000)))
+            return (upd, eid, t or "已完成回复")
+        return None
+
+    def _poll_cloud(self, now):
+        self._read_logs(now)
+        if self._routes:
+            stale = [k for k, ts in self._routes.items()
+                     if now - self._route_last.get(k, ts) > self.STALE_ROUTE
+                     or now - self._log_mtime > self.STALE_ROUTE]
+            for k in stale:
+                self._routes.pop(k, None)
+                self._route_last.pop(k, None)
+        cand = self._poll_catalog(now, force=(self._need_cat or self._cancel_at is not None))
+        self._need_cat = False
+        if cand:
+            upd, eid, summary = cand
+            since_hint = min(self._routes.values()) if self._routes else self._cloud_since
+            if self._routes:
+                # 目录已刷新但会话路由还没结束（通常就几秒）：先挂起，等路由收尾再报
+                self._pending_done = (upd, eid, summary, since_hint)
+                self._cancel_at = None
+                return {"working": since_hint, "note": "收尾中"}
+            self._pending_done = None
+            self._cancel_at = None
+            self._cancel_route = None
+            return {"done": (upd, eid, summary, since_hint)}
+        if self._routes:
+            since = min(self._routes.values())
+            self._cloud_since = since
+            self._cancel_at = None
+            return {"working": since, "note": "收尾中" if self._pending_done else "处理中"}
+        if self._pending_done is not None:
+            pd = self._pending_done
+            self._pending_done = None
+            self._cancel_at = None
+            self._cancel_route = None
+            return {"done": (pd[0], pd[1], pd[2], pd[3])}
+        if self._cancel_at is not None:
+            # 这一轮可能已经由 catalog 更新上报过完成
+            if self._cat_latest:
+                upd, tid, _t = self._cat_latest
+                done_eid = "gpt:%s:%d" % (tid, int(round(upd * 1000)))
+                if self.last_event_id == done_eid and abs(self._cancel_at - upd) <= self.CANCEL_GRACE + 1.0:
+                    self._cancel_at = None
+                    self._cancel_route = None
+                    return None
+            if now - self._cancel_at <= self.CANCEL_GRACE:
+                return {"working": self._cloud_since or self._cancel_at, "note": "收尾中"}
+            cancel_ts = self._cancel_at
+            rid = self._cancel_route
+            self._cancel_at = None
+            self._cancel_route = None
+            title = self._cat_latest[2] if self._cat_latest else ""
+            return {"done": (cancel_ts or now, "gpt:route:%s" % rid,
+                             title or "已完成回复", self._cloud_since)}
+        self._cloud_since = None
+        return None
+
+    # ---- 本地 Codex rollout ----
+    def _poll_rollout(self, now):
         if now >= self._next_scan or not self._active:
             self._scan(now)
         if not self._active:
-            self._idle(now)
-            return self.out(), events
+            return None
         try:
             st = os.stat(self._active)
         except OSError:
             self._active = None
-            self._idle(now)
-            return self.out(), events
-
+            return None
         key = (self._active, st.st_mtime_ns, st.st_size)
         if self._cache_key != key:
             self._cache_key = key
             self._cache_parsed = self._parse(self._active, st.st_mtime)
         p = self._cache_parsed
         if not p:
-            self._idle(now)
-            return self.out(), events
-
+            return None
         kind, eid, ts, text = p
         quiet = now - st.st_mtime
         if kind == "working":
             if quiet > self.STALE_WORKING:
-                self._idle(now, "上次会话未正常收尾")
-            else:
-                self._working(now, ts if ts else st.st_mtime)
-                self.note = "处理中"
-        else:
-            fresh = (now - ts) <= 20
-            if fresh:
-                self._done(now, eid, clean_summary(text), events, msg_time=ts)
+                return {"idle_note": "上次会话未正常收尾"}
+            return {"working": ts if ts else st.st_mtime, "note": "处理中"}
+        ts2 = ts or st.st_mtime
+        if (now - ts2) <= 20:
+            return {"done": (ts2, eid, clean_summary(text), self.working_since)}
+        return {"stale_done": (eid, clean_summary(text), ts2)}
+
+    def _poll(self, now, proc):
+        events = []
+        running, _, _ = self._cpu_of(proc, self.proc_names)
+        if not running:
+            self._off()
+            self._routes.clear()
+            self._route_last.clear()
+            self._cancel_at = None
+            self._cancel_route = None
+            self._pending_done = None
+            self._cloud_since = None
+            return self.out(), events
+
+        roll = self._poll_rollout(now)
+        cloud = self._poll_cloud(now)
+
+        # 1) 完成事件：两路取更新的那一个
+        done = None
+        if roll and roll.get("done"):
+            done = roll["done"]
+        if cloud and cloud.get("done"):
+            if done is None or cloud["done"][0] >= done[0]:
+                done = cloud["done"]
+        if done:
+            ts, eid, summary, since_hint = done
+            if (now - ts) <= 20:
+                self._done(now, eid, summary, events, msg_time=ts, since_hint=since_hint)
             else:
                 self.last_event_id = eid
-                self.last_summary = clean_summary(text) or self.last_summary
+                self.last_summary = summary or self.last_summary
                 self.state = "idle"
                 self.done_at = ts
                 self.working_since = None
                 self.note = ""
+            return self.out(), events
+
+        # 2) 进行中
+        since, note = None, ""
+        if roll and roll.get("working"):
+            since, note = roll["working"], roll.get("note") or "处理中"
+        if cloud and cloud.get("working"):
+            cs = cloud["working"]
+            since = min(since, cs) if since else cs
+            if cloud.get("note") == "收尾中" and not (roll and roll.get("working")):
+                note = "收尾中"
+        if since:
+            self._working(now, since)
+            self.note = note
+            return self.out(), events
+
+        # 3) 历史摘要与状态保持
+        if roll and roll.get("stale_done") and self.state != "done":
+            _eid, summary, ts = roll["stale_done"]
+            # 云端会话有更新的记录时，不让旧的本地 rollout 摘要盖掉它
+            if self._cat_latest is None or ts >= self._cat_latest[0]:
+                if summary:
+                    self.last_summary = summary
+                self.done_at = ts
+        if self.state == "done" and self.done_at and (now - self.done_at) <= self.DONE_HOLD:
+            return self.out(), events
+        idle_note = (roll or {}).get("idle_note", "")
+        self._idle(now, idle_note)
         return self.out(), events
 
 

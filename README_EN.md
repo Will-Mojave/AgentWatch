@@ -22,7 +22,9 @@ AgentWatch does **not** hook, proxy, or modify any of the monitored apps. It is 
 1. **Process sampling** — `CreateToolhelp32Snapshot` enumerates processes, `GetProcessTimes` computes per-process CPU usage. This tells whether an app is running, and gives Cursor (which keeps no local transcript) a coarse busy/idle signal.
 2. **Local session parsing** — each provider tails the app's own local state files:
    - **WorkBuddy**: `~/.workbuddy/projects/**/*.jsonl` — a turn is complete when the final assistant message is followed by the `acp-terminal-state` / `context-usage` closing events; intermediate narration messages (followed by `function_call`) stay *working*.
-   - **ChatGPT (Codex desktop)**: `~/.codex/sessions/**/rollout-*.jsonl` — `event_msg.task_started` / `event_msg.task_complete` (summary from `last_agent_message`).
+   - **ChatGPT (Codex desktop)** — two channels:
+     - *Codex mode*: `~/.codex/sessions/**/rollout-*.jsonl` — `event_msg.task_started` / `event_msg.task_complete` (summary from `last_agent_message`).
+     - *ChatGPT mode* (v26+ keeps conversations in the cloud and no longer writes rollouts): the desktop main-process log `%LOCALAPPDATA%/Codex/Logs/**/codex-desktop-*.log` records a local Work session route (`conversationId=local-chatgpt:<uuid>`) at the start of each turn and cancels it at the end → *working*; `~/.codex/sqlite/codex.db` table `local_thread_catalog` (`source_kind='chatgpt'`) bumps `source_updated_at` with the conversation title when the reply lands → *done* + summary.
    - **Grok Bot**: `%APPDATA%/Grok Bot/sand-client-persistence/*.blob` — scans the `value.entries` log of the conversation with the newest *entry timestamp*, infers completion when assistant text has been quiet for ≥10 s and CPU has dropped.
    - **Cursor**: CPU-only heuristic (sustained ≥7% → working, ≤2% for 8 s → "probably done").
 3. **State machine** — every provider outputs `off / idle / working / done`; the first poll only establishes a baseline, and each completion is de-duplicated by event ID, so old history never triggers a false toast.

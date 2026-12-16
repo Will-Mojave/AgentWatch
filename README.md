@@ -97,7 +97,8 @@ flowchart LR
     subgraph 系统层["Windows 系统层（只读）"]
         A1["进程列表 / CPU 时间<br/>Toolhelp32 + GetProcessTimes"]
         A2["WorkBuddy 会话<br/>~/.workbuddy/projects/**/*.jsonl"]
-        A3["Codex 会话<br/>~/.codex/sessions/**/rollout-*.jsonl"]
+        A3["Codex 本地会话 rollout<br/>~/.codex/sessions/**/rollout-*.jsonl"]
+        A3B["桌面端 ChatGPT 模式<br/>Codex/Logs 桌面日志 + sqlite/codex.db"]
         A4["Grok Bot 持久化<br/>AppData/Roaming/Grok Bot/.../*.blob"]
     end
 
@@ -122,6 +123,7 @@ flowchart LR
     A1 --> P0
     A2 --> P1
     A3 --> P2
+    A3B --> P2
     A4 --> P3
     P0 --> P1 & P2 & P3 & P4
     P1 & P2 & P3 & P4 --> S
@@ -148,7 +150,7 @@ flowchart LR
 | 应用 | 读取的本地文件 | 判定依据 | 判定精度 |
 | --- | --- | --- | --- |
 | WorkBuddy | `~/.workbuddy/projects/**/*.jsonl`（取 mtime 最新的会话） | 轮次收尾事件 `acp-terminal-state` / `context-usage` | ✅ 事件级，精确 |
-| ChatGPT（Codex 桌面端） | `~/.codex/sessions/**/rollout-*.jsonl`（取最新 rollout） | `event_msg.task_started` / `task_complete` | ✅ 事件级，精确 |
+| ChatGPT（Codex 桌面端） | Codex 模式：`~/.codex/sessions/**/rollout-*.jsonl`；ChatGPT 模式：`%LOCALAPPDATA%/Codex/Logs/**/codex-desktop-*.log` + `~/.codex/sqlite/codex.db` | `event_msg.task_started` / `task_complete`；或日志里本地 Work 会话路由的起止 + `local_thread_catalog` 的 `source_updated_at` | ✅ 事件级，精确 |
 | Grok Bot | `%APPDATA%/Grok Bot/sand-client-persistence/*.blob`（JSON，含 `value.entries`） | 条目类型 + 条目时间戳静默 + 进程 CPU | ⚠️ 启发式 |
 | Cursor | 无本地会话可读（3.x 会话在云端） | 进程 CPU 活动 | ⚠️ 纯推断 |
 
@@ -181,14 +183,31 @@ WorkBuddy 的每个会话是一个 JSONL 事件流，事件类型包括：`messa
 - **过期保护**：最后事件仍是进行中、但文件超过 10 分钟没更新，视为「上次会话未正常收尾」→ 回到空闲，避免崩溃残留导致永远转圈。
 - 只对 20 秒内新发生的完成弹通知；基线阶段读到的历史完成只更新摘要、不弹卡片。
 
-#### 2.2 ChatGPT（Codex 桌面端）—— 最干净的显式事件
+#### 2.2 ChatGPT（Codex 桌面端）—— 两条通道：本地 Codex 会话 + ChatGPT 云端会话
 
-本机的 ChatGPT 桌面端实际是 OpenAI Codex 应用（`OpenAI.Codex` 商店包，进程名 `ChatGPT`），它的会话 rollout 文件里有非常规整的生命周期事件：
+本机的 ChatGPT 桌面端实际是 OpenAI Codex 应用（`OpenAI.Codex` 商店包，进程名 `ChatGPT`）。它有两种工作模式，落盘方式完全不同，所以 `CodexProvider` 同时看两路信号：
+
+**通道 A：Codex 模式的本地会话 rollout（`~/.codex/sessions/**/rollout-*.jsonl`）**
+
+会话文件里有非常规整的生命周期事件：
 
 - `{"type":"event_msg","payload":{"type":"task_started","turn_id":...}}` → 执行中，计时从该事件时间起；
 - `{"type":"event_msg","payload":{"type":"task_complete","turn_id":...,"last_agent_message":"..."}}` → 完成，摘要直接取 `last_agent_message`。
 
 只扫描每个 rollout 尾部 128 KB 内最后一条生命周期事件即可，无需防抖。文件长时间无更新但状态仍是 `task_started`（异常中断）超过 15 分钟视为过期。
+
+**通道 B：ChatGPT 模式的云端会话（26.1212 起不再写 rollout）**
+
+新版桌面端里，ChatGPT 模式的对话内容存在云端、本地不落 JSONL，但会留下两处可靠痕迹：
+
+1. **执行中**：桌面端主进程日志 `%LOCALAPPDATA%\Codex\Logs\YYYY\MM\DD\codex-desktop-*-<pid>-*.log` 里，每一轮对话都会成对出现本地 Work 会话路由的起止：
+   - `IAB_LIFECYCLE captured session route conversationId=local-chatgpt:<uuid>` / `prepared local Work session route ...` → 本轮开始，进入「执行中」，计时从此行时间戳起；
+   - `IAB_LIFECYCLE canceled local Work session route conversationId=local-chatgpt:<uuid>` → 本轮结束。
+   - 图片生成等长任务轮询时还会周期性写 `chatgpt_conversation_refetch_completed ... statusAfter=active-tpp-turn`，同样作为「执行中」的佐证。
+   - Provider 每次只增量读取日志新追加的字节；首次发现某个日志文件时回读尾部 512 KB 重建当前仍在执行中的会话，所以即使在任务进行中才启动 AgentWatch，也能立刻显示「执行中」并在结束时正常通知。
+2. **完成与摘要**：会话目录库 `~/.codex/sqlite/codex.db` 的 `local_thread_catalog` 表（`source_kind='chatgpt'`）在每轮回复落库时刷新 `source_updated_at`，并带有会话标题 `display_title`。Provider 每秒只读查询一次，发现某会话的 `source_updated_at` 变大且足够新鲜（≤30 秒）就判定完成，摘要取该会话标题（清洗 Markdown 后）。
+
+两路信号在时间上通常差 2~4 秒：目录先刷新、路由后取消。Provider 的做法是目录先刷新时先把完成**挂起**、继续保持「收尾中」，等路由取消（或兜底宽限 5 秒）再正式报完成，这样计时完整、通知只弹一次、也不会在「已完成/执行中」之间闪烁。`event_id` 用 `会话 id + 更新时间戳` 去重；路由取消后目录迟迟不更新时，用最近会话标题兜底完成，避免卡在「执行中」。
 
 #### 2.3 Grok Bot —— 条目时间戳 + 静默 + CPU 三重条件
 
@@ -248,7 +267,7 @@ stateDiagram-v2
 每个 Provider 共享 `BaseProvider` 的几条铁律：
 
 - **基线（`started`）**：启动后的第一次 poll 只记录现场（如果当时正在执行，就把计时起点设为进行中事件的时间），**绝不**把历史完成当新完成推通知。顺带一个体验细节：基线时若最后状态是「完成」，状态记为 `idle` 并展示摘要，而不是假装「刚刚完成」。
-- **事件去重**：每个完成都带唯一 `event_id`（WorkBuddy 消息 id / Codex `turn_id` / Grok 条目 id / Cursor 任务序号），与 `last_event_id` 相同就不再触发；同一轮完成只弹一次。
+- **事件去重**：每个完成都带唯一 `event_id`（WorkBuddy 消息 id / Codex `turn_id` / ChatGPT 云端会话 `会话 id + source_updated_at` / Grok 条目 id / Cursor 任务序号），与 `last_event_id` 相同就不再触发；同一轮完成只弹一次。
 - **新鲜度窗口**：只有距现在足够近的完成才弹通知（WorkBuddy/Codex ≤ 20 秒，Grok ≤ 30 秒），避免启动或文件同步时把旧结论当新完成。
 - **过期保护**：长时间停在「进行中」但底层文件/条目早已不再更新的异常状态会自动回落为空闲并给出提示（WorkBuddy 600 秒、Codex 900 秒、Grok 300 秒 + CPU 低）。
 - **耗时计算**：`duration = 完成检测时刻 − 本轮开始时刻`（本轮 user 消息 / `task_started` / 最后 `user` 条目 / Cursor 首次高 CPU 时刻）。
@@ -289,10 +308,11 @@ py selftest.py
 
 - WorkBuddy：基线不通知 / 用户消息→执行中 / 中途说明沉默 14 秒不误报 / 工具调用 / 最终回答+收尾事件→完成且只通知一次 / 耗时从本轮 user 消息起算 / 旧格式会话防抖兜底 / 进程退出→未运行；
 - Codex：`task_started`→执行中；`task_complete`→完成+摘要+耗时；
+- ChatGPT 桌面端（云端会话）：基线不通知 / 本地 Work 会话路由创建→执行中（计时从路由时间起）/ 目录已刷新但路由未结束→收尾中不抢跑 / 路由取消→完成+清洗后的会话标题+耗时 / 不重复通知 / 完成态保持后回落 / 路由先取消目录未同步→宽限兜底完成 / `statusAfter=active-tpp-turn` 日志驱动执行中 / 启动时正在执行→回读日志尾部识别 / 进程退出→未运行；
 - Grok：用户消息 / 流式输出持续中 / 静默+CPU 低→完成 / `user-form`→等待输入不误报 / **陈旧 blob 刷新 mtime 不算执行中** / 按条目时间选真正活跃会话；
 - Cursor：持续高 CPU→执行中；回落 8 秒→完成且标注「可能已完成」。
 
-当前结果：`ALL PASS`（35 项断言）。
+当前结果：`ALL PASS`（54 项断言）。
 
 ---
 
@@ -329,7 +349,7 @@ AgentWatch/
 └─ .gitignore            # 忽略 config.json / 日志 / 构建产物
 ```
 
-核心代码规模：`agentwatch.py` 约 36 KB、`providers.py` 约 31 KB、`selftest.py` 约 12 KB。
+核心代码规模：`agentwatch.py` 约 36 KB、`providers.py` 约 45 KB、`selftest.py` 约 18 KB。
 
 ---
 
@@ -340,7 +360,7 @@ AgentWatch/
 | 应用 | 实测版本 | 备注 |
 | --- | --- | --- |
 | WorkBuddy | 5.13.1 | 会话格式以 `acp-terminal-state` / `context-usage` 收尾 |
-| ChatGPT（Codex 桌面端） | `OpenAI.Codex_26.1212.4238.0`（商店包，进程名 `ChatGPT`） | rollout 事件流 |
+| ChatGPT（Codex 桌面端） | `OpenAI.Codex_26.1212.4238.0`（商店包，进程名 `ChatGPT`） | 双通道：Codex 模式读 rollout 事件流；ChatGPT 模式读桌面日志里的本地 Work 会话路由 + `sqlite/codex.db` 会话目录 |
 | Grok Bot | 1.11.3 | `sand-client-persistence` blob 结构 `schemaVersion 1` |
 | Cursor | 3.32.25 | 仅 CPU 启发式 |
 
@@ -360,6 +380,7 @@ AgentWatch/
 ## 十、已知限制
 
 - **Grok Bot、Cursor 的完成属于推断**：Grok 依赖静默 10 秒 + CPU 回落；Cursor 只靠 CPU。WorkBuddy 与 ChatGPT 是事件级精确判定。
+- **ChatGPT 云端会话依赖桌面端内部日志与本地会话目录**：这些不是公开接口，OpenAI 更新桌面端后字段/路径可能变化（已按 26.1212 适配，并提供「日志缺失时只靠会话目录刷新报完成」的降级路径）；若未来完全改动，回退为只显示空闲、不误报。
 - **只跟踪每个应用当前最活跃的一个会话**：同一应用同时开多个并行会话时，只反映最近活跃的那个。
 - **通知固定在主屏工作区右下角**；面板可拖到任意屏幕，但多屏位置记忆共用一套坐标系。
 - **WorkBuddy 旧版格式**（尾部无收尾事件）退回 4 秒防抖，可能被很长的思考停顿误触发一次；新格式不受影响。

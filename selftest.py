@@ -6,6 +6,7 @@
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -151,6 +152,124 @@ touch_time(roll, t0 + 60)
 st, ev = cx.poll(t1 := t0 + 61, proc_cx)
 check(st["state"] == "done" and len(ev) == 1 and "4 个文件" in ev[0]["summary"], "task_complete -> done + 通知")
 check(ev and 59 < ev[0]["duration"] < 62, "耗时从 task_started 计算: %s" % (ev[0]["duration"] if ev else None))
+
+# ------------------------------------------------------------------ ChatGPT 桌面端（云端会话）
+print("[ChatGPT 桌面端：会话目录 + 桌面日志]")
+cat_path = os.path.join(FAKE, ".codex", "sqlite", "codex.db")
+os.makedirs(os.path.dirname(cat_path), exist_ok=True)
+cat = sqlite3.connect(cat_path)
+cat.execute("create table local_thread_catalog (thread_id text, display_title text, "
+            "source_updated_at real, source_kind text)")
+cat.execute("insert into local_thread_catalog values (?,?,?,?)", ("t-old", "旧对话标题", t0 - 3600, "chatgpt"))
+cat.commit()
+
+
+def set_cat(tid, title, upd):
+    cat.execute("delete from local_thread_catalog where thread_id=?", (tid,))
+    cat.execute("insert into local_thread_catalog values (?,?,?,?)", (tid, title, upd, "chatgpt"))
+    cat.commit()
+
+
+def log_path_for(ts):
+    lt = time.localtime(ts)
+    d = os.path.join(FAKE, "AppData", "Local", "Codex", "Logs", "%04d" % lt.tm_year,
+                     "%02d" % lt.tm_mon, "%02d" % lt.tm_mday)
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "codex-desktop-test-1234-t0-i1-000000-0.log")
+
+
+def append_log(path, lines, ts):
+    with open(path, "a", encoding="utf-8") as f:
+        for ln in lines:
+            f.write(ln + "\n")
+    touch_time(path, ts)
+
+
+def route_line(ts, action, rid, kind="route"):
+    return "%s info [browser-session-registry] IAB_LIFECYCLE %s conversationId=local-chatgpt:%s" % (iso(ts), action, rid)
+
+
+tc = t0 + 200
+logp = log_path_for(tc)
+w(logp, "%s info [other] unrelated startup line\n" % iso(tc))
+touch_time(logp, tc)
+cx1 = P.CodexProvider()
+st, ev = cx1.poll(tc + 1, proc_cx)
+check(st["state"] == "idle" and not ev, "云端基线：idle 且不通知")
+check("旧对话标题" in st["summary"], "云端基线：展示最近会话标题 %r" % st["summary"])
+
+# 第 1 轮：路由创建 -> 执行中；目录先刷新、路由后取消 -> 完成后通知
+ta = tc + 5
+append_log(logp, [route_line(ta, "captured session route", "aaaa0001-0000-0000-0000-000000000001"),
+                  route_line(ta, "prepared local Work session route", "aaaa0001-0000-0000-0000-000000000001")], ta)
+st, ev = cx1.poll(ta + 0.5, proc_cx)
+check(st["state"] == "working" and not ev, "本地 Work 会话路由创建 -> working")
+check(st["since"] is not None and abs(st["since"] - ta) <= 1.0, "执行中计时从路由创建时间起算")
+
+st, ev = cx1.poll(ta + 6, proc_cx)
+check(st["state"] == "working" and not ev, "执行期间持续 working")
+
+tb = ta + 12
+set_cat("t-new", "## 优化界面方法", tb - 0.6)
+st, ev = cx1.poll(tb - 3, proc_cx)
+check(st["state"] == "working" and not ev and st["note"] == "收尾中",
+      "目录已刷新但路由未结束 -> 仍 working / 收尾中，不抢跑通知")
+
+append_log(logp, [route_line(tb, "canceled local Work session route", "aaaa0001-0000-0000-0000-000000000001")], tb)
+st, ev = cx1.poll(tb + 0.3, proc_cx)
+check(st["state"] == "done" and len(ev) == 1 and "优化界面方法" in ev[0]["summary"],
+      "路由取消 -> done + 通知（标题已清洗 Markdown）: %r" % (ev[0]["summary"] if ev else None))
+check(ev and 11 < ev[0]["duration"] < 14, "耗时从路由创建算到结束: %s" % (ev[0]["duration"] if ev else None))
+st, ev = cx1.poll(tb + 1.0, proc_cx)
+check(st["state"] == "done" and not ev, "同一完成事件不重复通知")
+st, ev = cx1.poll(tb + 25, proc_cx)
+check(st["state"] == "idle" and not ev, "完成后展示 20s 再回落 idle")
+
+# 第 2 轮：路由先取消、目录未同步 -> 宽限期后兜底完成
+tb2 = tb + 40
+append_log(logp, [route_line(tb2, "captured session route", "bbbb0002-0000-0000-0000-000000000002")], tb2)
+st, ev = cx1.poll(tb2 + 0.3, proc_cx)
+check(st["state"] == "working" and not ev, "第二轮路由创建 -> working")
+tc2 = tb2 + 5
+append_log(logp, [route_line(tc2, "canceled local Work session route", "bbbb0002-0000-0000-0000-000000000002")], tc2)
+st, ev = cx1.poll(tc2 + 0.3, proc_cx)
+check(st["state"] == "working" and st["note"] == "收尾中" and not ev,
+      "路由取消但目录未同步 -> working / 收尾中")
+st, ev = cx1.poll(tc2 + cx1.CANCEL_GRACE + 0.5, proc_cx)
+check(st["state"] == "done" and len(ev) == 1 and "优化界面方法" in ev[0]["summary"],
+      "超过宽限期 -> 兜底 done + 最近会话标题")
+
+# 第 3 轮：日历刷新（statusAfter=active-tpp-turn）也能驱动进行中；取消后交给目录更新
+tb3 = tc2 + 30
+append_log(logp, [
+    "%s info [electron-message-handler] chatgpt_conversation_refetch_completed asyncStatus=3 conversationId=6b225d76-8098-83ee-b65d-bcbc0a745b9f reason=image_generation_poll statusAfter=active-tpp-turn statusBefore=active-tpp-turn" % iso(tb3),
+], tb3)
+st, ev = cx1.poll(tb3 + 0.3, proc_cx)
+check(st["state"] == "working" and not ev, "日志 statusAfter=active-tpp-turn -> working")
+set_cat("t-new", "优化界面方法 v2", tb3 + 4)
+append_log(logp, [
+    route_line(tb3 + 5, "canceled local Work session route", "bbbb0002-0000-0000-0000-000000000002"),
+    "%s info [electron-message-handler] chatgpt_conversation_refetch_completed asyncStatus=null conversationId=6b225d76-8098-83ee-b65d-bcbc0a745b9f reason=image_generation_poll statusAfter=idle statusBefore=idle" % iso(tb3 + 5),
+], tb3 + 5)
+st, ev = cx1.poll(tb3 + 5.3, proc_cx)
+check(st["state"] == "done" and len(ev) == 1 and "优化界面方法 v2" in ev[0]["summary"],
+      "tpp 状态 + 目录刷新 -> done + 新标题: %r" % (ev[0]["summary"] if ev else None))
+
+# 启动时正在执行：从日志尾部重建进行中的会话
+cx2 = P.CodexProvider()
+tb4 = tb3 + 40
+append_log(logp, [route_line(tb4, "captured session route", "cccc0003-0000-0000-0000-000000000003")], tb4)
+st, ev = cx2.poll(tb4 + 2, proc_cx)
+check(st["state"] == "working" and not ev, "启动时正在执行 -> 回读日志尾部识别为 working")
+check(st["since"] is not None and abs(st["since"] - tb4) <= 1.0, "进行中计时沿用路由创建时间")
+set_cat("t-new", "启动时正在跑的任务", tb4 + 8)
+append_log(logp, [route_line(tb4 + 9, "canceled local Work session route", "cccc0003-0000-0000-0000-000000000003")], tb4 + 9)
+st, ev = cx2.poll(tb4 + 9.3, proc_cx)
+check(st["state"] == "done" and len(ev) == 1 and "启动时正在跑的任务" in ev[0]["summary"],
+      "启动后完成的这一轮 -> done + 通知")
+
+st, ev = cx2.poll(tb4 + 20, {})
+check(st["state"] == "off", "ChatGPT 进程退出 -> off")
 
 # ------------------------------------------------------------------ Grok
 print("[Grok Bot]")
