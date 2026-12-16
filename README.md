@@ -1,0 +1,384 @@
+# AgentWatch
+
+> 桌面 AI 智能体悬浮监控条 —— 一块常驻桌面角落的轻量面板，实时显示 **WorkBuddy / ChatGPT（Codex 桌面端）/ Grok Bot / Cursor** 是在干活、空闲还是没开；任何智能体任务一完成，屏幕右下角立刻弹出一张带**摘要 + 耗时**的通知卡片。
+
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4)](#兼容性)
+[![Python](https://img.shields.io/badge/Python-3.10%2B%20(tkinter)-3776AB)](https://www.python.org/)
+[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/Will-Mojave/AgentWatch)](https://github.com/Will-Mojave/AgentWatch/releases/latest)
+
+简体中文 | [English](README_EN.md)
+
+| 悬浮面板 | 完成通知 |
+| --- | --- |
+| ![panel](preview-panel.png) | ![toast](preview-toast.png) |
+
+---
+
+## 一、它解决什么问题：工作场景
+
+现在很多人同时开着好几个桌面智能体：WorkBuddy 在写报告、Codex（ChatGPT 桌面端）在改代码、Grok Bot 在查资料、Cursor 在跑重构。它们共同的痛点是——**发出指令后不知道它还在不在干、什么时候能干完，只能反复切窗口看**。
+
+AgentWatch 面向的就是这些场景：
+
+### 场景 1：多智能体并行，一眼看清谁在忙
+同时给 WorkBuddy 和 ChatGPT 派了活，还想再开 Cursor 干点别的。看一眼悬浮条就知道：哪些在「执行中 00:42」、哪些已经空闲，不用逐个 Alt+Tab 确认。
+
+### 场景 2：长任务跑着，人去干别的
+发完任务切去看文档、回消息、开会。面板常驻置顶只占一小块；任务一结束，右下角滑出通知卡片，扫一眼摘要就知道结果值不值得马上切过去。点卡片或面板对应行，直接跳到那个应用窗口。
+
+### 场景 3：任务在你看不见的时候完成
+把面板 `✕` 藏进右下角系统托盘，程序仍在后台监控。哪怕窗口不在前台、面板被收起，完成通知照样弹出来。
+
+### 场景 4：判断「它到底是卡住了还是还在思考」
+WorkBuddy 中途会输出「我先看一下……」这类过程性说明，但那一轮并没有结束。AgentWatch 用每轮的**收尾事件**而不是「消息停顿多久」来判断，因此不会把中途说明误报成「任务完成」；同时面板上的计时器、副标题（调用工具中 / 思考中 / 输出中 / 等待你输入）能告诉你它正停在哪一步。
+
+### 场景 5：留下工作节奏的痕迹
+面板会记住每个应用最近一次完成的**时间与摘要**，空闲时也显示「最近：……」，随时能回忆「刚才那条到底给了什么结论」。
+
+**不适合的场景**：它不代理、不拦截、不修改任何受监控的应用，也不做远程监控或多机同步；它只是**本机的一个只读观测者**。
+
+---
+
+## 二、功能特性
+
+- **四应用同屏监控**：WorkBuddy、ChatGPT（Codex 桌面端）、Grok Bot、Cursor，一行一个状态。
+- **四态展示**：`未运行` / `空闲` / `执行中 + 实时计时 + 阶段提示` / `✓ 完成 HH:MM`。
+- **完成通知卡片**：右下角滑入，显示应用名、完成时间、耗时、摘要（最多两行）；点击卡片定位应用；连续完成自动排队。
+- **托盘常驻**：`✕` 隐藏到右下角托盘；托盘单击/双击切换面板；托盘右键菜单可显示/隐藏、迷你条模式、提示音开关、开机自启、退出。
+- **迷你胶囊**：`—` 收起成小胶囊，只显示「N 个执行中 / 空闲」，点一下展开。
+- **界面细节**：无边框圆角卡片、置顶、可拖动并记忆位置、执行中呼吸光环、按钮悬停高亮、DPI 感知（本机 225% 缩放依然清晰）。
+- **零侵入、纯本地**：不 hook 进程、不抓包、不上传任何数据；只读各应用自己的本地会话文件 + 进程 CPU 时间。
+- **单文件 EXE**：`AgentWatch.exe` 约 19 MB，内置 Python 运行时与依赖，用户机器无需安装 Python。
+- **单实例**：重复启动不会出现第二个面板；离线自检脚本 `selftest.py` 覆盖所有状态迁移（35 项断言）。
+
+---
+
+## 三、下载与使用
+
+### 1. 运行
+
+到 [Releases](https://github.com/Will-Mojave/AgentWatch/releases/latest) 下载 `AgentWatch.exe`，双击运行。无控制台窗口，无需本机 Python。
+
+也可以从源码运行（开发用）：
+
+```bash
+pip install pystray pillow
+py agentwatch.py
+```
+
+### 2. 界面操作
+
+| 操作 | 效果 |
+| --- | --- |
+| 拖动面板任意空白处 | 移动悬浮条；松手后位置写入同目录 `config.json`，下次原位出现 |
+| 左键点击某一行 | 把对应应用的窗口切到前台 |
+| 点击标题栏 `—` | 收起为迷你胶囊；点击胶囊恢复 |
+| 点击标题栏 `✕` | 隐藏面板到右下角系统托盘（后台继续监控，完成通知照常弹） |
+| 右键面板 | 菜单：提示音、开机自动启动、收起为迷你条、隐藏到托盘、回到默认位置、退出 |
+| 点击托盘图标 | 切换显示 / 隐藏面板（图标可能在任务栏 `^` 溢出区里，可拖出来固定） |
+| 右键托盘图标 | 显示/隐藏面板、迷你条模式、任务完成提示音、开机自动启动、退出 AgentWatch |
+| 点击完成通知卡片 | 跳到对应应用窗口；卡片默认停留 7 秒，之后淡出 |
+
+### 3. 配置与日志
+
+- `config.json`（EXE 同目录，自动生成）：`x` / `y` 位置、`collapsed` 迷你条状态、`sound` 提示音、`toast_secs` 通知停留秒数（默认 7）。
+- 开机自启：右键勾选即写入 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\AgentWatch.vbs`，再点一次取消。
+- `tray_error.log`：仅在托盘初始化失败时生成，正常不会出现。
+
+---
+
+## 四、工作原理
+
+### 0. 总览
+
+AgentWatch 是一个单进程桌面程序（Python + tkinter），内部由四层组成：
+
+```mermaid
+flowchart LR
+    subgraph 系统层["Windows 系统层（只读）"]
+        A1["进程列表 / CPU 时间<br/>Toolhelp32 + GetProcessTimes"]
+        A2["WorkBuddy 会话<br/>~/.workbuddy/projects/**/*.jsonl"]
+        A3["Codex 会话<br/>~/.codex/sessions/**/rollout-*.jsonl"]
+        A4["Grok Bot 持久化<br/>AppData/Roaming/Grok Bot/.../*.blob"]
+    end
+
+    subgraph 采集层["Provider 层（每 450ms 轮询）"]
+        P0["ProcSampler<br/>按 exe 聚合 pids + CPU 占用"]
+        P1["WorkBuddyProvider"]
+        P2["CodexProvider"]
+        P3["GrokProvider"]
+        P4["CursorProvider<br/>CPU 启发式"]
+    end
+
+    subgraph 逻辑层["状态机（每个 Provider 各自维护）"]
+        S["off → idle → working → done<br/>基线 / 去重 / 过期保护 / 摘要清洗"]
+    end
+
+    subgraph 展示层["UI 层（tkinter + pystray）"]
+        U1["置顶悬浮面板 / 迷你胶囊"]
+        U2["右下角完成通知卡片（队列 + 滑入淡出）"]
+        U3["系统托盘图标与菜单"]
+    end
+
+    A1 --> P0
+    A2 --> P1
+    A3 --> P2
+    A4 --> P3
+    P0 --> P1 & P2 & P3 & P4
+    P1 & P2 & P3 & P4 --> S
+    S -- "状态变化" --> U1
+    S -- "完成事件" --> U2
+    S -- "执行中数量" --> U3
+```
+
+核心思路：**先看进程在不在、再读它自己写的账本，最后用状态机把「过程噪声」过滤成「一次完成」**。
+
+### 1. 进程层采样：在不在跑、CPU 忙不忙
+
+`providers.py` 里的 `ProcSampler` 完全用 Windows API 实现，不依赖 psutil：
+
+- `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` + `Process32FirstW/NextW` 枚举全部进程；
+- 对每个 PID 调 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetProcessTimes` 取内核态/用户态 CPU 时间；
+- 两次采样之间的 CPU 时间增量 ÷ 墙钟时间 = 该进程占单核的比例（`1.0` = 吃满一个核），按 exe 名小写聚合；
+- 每个应用可配置多个进程名（如 WorkBuddy 有多个 `WorkBuddy-app` 进程），pids 用于「点击行切到前台」时 `EnumWindows` 按 PID 找可见有标题的窗口并 `SetForegroundWindow`。
+
+### 2. 各应用的信号解析
+
+四个应用的可观测性完全不同，所以每个应用一个 Provider，**能拿到显式事件的用事件，拿不到的才退回启发式**。
+
+| 应用 | 读取的本地文件 | 判定依据 | 判定精度 |
+| --- | --- | --- | --- |
+| WorkBuddy | `~/.workbuddy/projects/**/*.jsonl`（取 mtime 最新的会话） | 轮次收尾事件 `acp-terminal-state` / `context-usage` | ✅ 事件级，精确 |
+| ChatGPT（Codex 桌面端） | `~/.codex/sessions/**/rollout-*.jsonl`（取最新 rollout） | `event_msg.task_started` / `task_complete` | ✅ 事件级，精确 |
+| Grok Bot | `%APPDATA%/Grok Bot/sand-client-persistence/*.blob`（JSON，含 `value.entries`） | 条目类型 + 条目时间戳静默 + 进程 CPU | ⚠️ 启发式 |
+| Cursor | 无本地会话可读（3.x 会话在云端） | 进程 CPU 活动 | ⚠️ 纯推断 |
+
+下面逐个说明。
+
+#### 2.1 WorkBuddy —— 用「收尾事件」区分中途说明与最终回答
+
+WorkBuddy 的每个会话是一个 JSONL 事件流，事件类型包括：`message`（user / assistant）、`reasoning`、`function_call`、`function_call_result`、`acp-terminal-state`、`context-usage`、`ai-title` 等。
+
+关键发现（对真实会话采样得出）：
+
+- 助手在任务中途也会产出说明性消息（例如「我先看一下……」），它和最终回答在**字段上没有任何区别**，都是 `message / role=assistant / status=completed`；
+- 真正的区别在它**后面跟的事件**：
+  - 中途说明之后 0.004~0.05 秒内一定紧跟 `function_call`（模型马上调工具）；
+  - 一轮结束时，最终助手消息之后会追加 `acp-terminal-state` → `context-usage` 两个收尾事件。
+
+因此 Provider 的判定规则是（从文件尾部倒序扫描，维护 `saw_end` 标志）：
+
+```text
+扫描到 context-usage / acp-terminal-state          → saw_end = True，继续往前
+扫描到 message(assistant)：
+    saw_end 为真                      → 本轮「最终回答」→ 完成
+    saw_end 为假（且文件里存在收尾事件）→ 中途说明 → 保持「执行中 · 思考中」
+    旧格式（整段尾部没有收尾事件）      → 退回 4 秒静默防抖兜底
+扫描到 message(user) / reasoning / function_call / function_call_result → 执行中
+```
+
+- **计时起点**：本轮 `user` 消息的 `timestamp`；**摘要**：最终 `output_text` 清洗 Markdown 后截取。
+- **为什么不会误报**：中途说明后即使模型「思考」沉默 10 秒以上（期间没有写文件），由于它后面没有收尾事件、且文件其它位置存在收尾事件，状态仍是「执行中」，而不是「完成」。自检用例专门覆盖了「中途说明后沉默 14 秒也不误报」。
+- **过期保护**：最后事件仍是进行中、但文件超过 10 分钟没更新，视为「上次会话未正常收尾」→ 回到空闲，避免崩溃残留导致永远转圈。
+- 只对 20 秒内新发生的完成弹通知；基线阶段读到的历史完成只更新摘要、不弹卡片。
+
+#### 2.2 ChatGPT（Codex 桌面端）—— 最干净的显式事件
+
+本机的 ChatGPT 桌面端实际是 OpenAI Codex 应用（`OpenAI.Codex` 商店包，进程名 `ChatGPT`），它的会话 rollout 文件里有非常规整的生命周期事件：
+
+- `{"type":"event_msg","payload":{"type":"task_started","turn_id":...}}` → 执行中，计时从该事件时间起；
+- `{"type":"event_msg","payload":{"type":"task_complete","turn_id":...,"last_agent_message":"..."}}` → 完成，摘要直接取 `last_agent_message`。
+
+只扫描每个 rollout 尾部 128 KB 内最后一条生命周期事件即可，无需防抖。文件长时间无更新但状态仍是 `task_started`（异常中断）超过 15 分钟视为过期。
+
+#### 2.3 Grok Bot —— 条目时间戳 + 静默 + CPU 三重条件
+
+Grok Bot 桌面端把会话以 blob JSON 存在 `sand-client-persistence` 目录，结构是：
+
+```json
+{"schemaVersion":1,"value":{"entries":[
+  {"kind":"message","role":"user","content":"...","timestampMs":1797400514924},
+  {"kind":"send-message","message":{"type":"text","content":"..."},"timestampMs":1797400514252},
+  {"kind":"send-message","message":{"type":"user-form","formRequest":{}},"timestampMs":1797400550000}
+],"persistedAt":1797400521367}}
+```
+
+条目种类与含义：
+
+- `message / role=user`、`user-attachment`、`message / role=assistant & isStreaming=true`、非文本卡片 → **执行中**；
+- `send-message / type=text` → 助手输出（可能是流式片段、过程汇报，也可能是最终回答）；
+- `send-message / type=user-form` → 智能体弹出安全输入表单**等用户操作** → 空闲 ·「等待你输入」。
+
+判定规则：
+
+1. **选会话**：扫描 mtime 在 24 小时内、最新的最多 6 个 blob，逐个解析出各自的「最后条目时间戳」，取时间最新的那一个。**不按文件 mtime 选**（原因见下）。
+2. **判状态**：最后决定性条目是「执行中」类 → 执行中（最后事件超过 300 秒没更新且 CPU 低则视为已结束）；是 `user-form` → 空闲·等待你输入；是助手文本 → 条目时间静默 ≥ 10 秒且进程 CPU 回落到 ≤ 5% 单核 → **完成**。
+3. 文本完成后超过 30 秒才首次被观测到（例如程序刚启动）→ 只作历史展示，不弹通知。
+
+> **踩过的坑：不能信文件 mtime。** Grok 桌面端会在后台周期性重写、同步大量旧会话 blob——文件 mtime 和 `persistedAt` 都是「刚刚」，但 `entries` 里的时间戳可能是几天前的。早期版本用 mtime 当活跃度，结果把一条 5 天前结束的会话显示成「执行中 53 小时」。现在严格按**条目时间戳**判断活跃与静默，并选出真正最新的会话；`selftest.py` 里有「旧 blob 被刷新 mtime 仍显示空闲」「旧 blob mtime 更新也不能盖过真正活跃会话」的回归用例。
+
+由于没有显式的「轮次结束」事件，这个 Provider 属于**启发式**：模型在输出一段中间文字后如果静默执行工具超过 10 秒且 CPU 很低，可能提前报完成。这是可观测性边界，文档如实说明。
+
+#### 2.4 Cursor —— 只能靠 CPU 活动推断
+
+经确认本机 Cursor 3.32.25 的智能体会话不在本地落盘（`state.vscdb` 里只有 UI 布局/设置，`ai-tracking` 库只记 AI 代码追踪，没有活跃任务状态）。因此 CursorProvider 只能用进程族的 CPU 活动推断：
+
+- 指数平滑后 CPU ≥ 7% 单核 且连续 3 个采样 → **执行中**；
+- 进入执行中后，CPU ≤ 2% 单核 且持续 8 秒 → **完成**，摘要固定为「Cursor 的持续活动已停止，任务可能已完成」；
+- 未运行 → 未运行。
+
+局限很明确：编译、装依赖等重 CPU 操作可能误报「可能已完成」；生成文本时若 CPU 不高也可能识别不到。阈值都在 `providers.py` 的 `CursorProvider` 类常量里，可自行调整。
+
+### 3. 状态机：如何把连续信号变成「一次完成」事件
+
+```mermaid
+stateDiagram-v2
+    [*] --> off
+    off --> idle: 进程出现 + 基线（不通知）
+    off --> working: 进程出现且已在任务中（基线，计时从进行中事件起）
+    idle --> working: 用户消息 / 工具调用 / 开始产出
+    working --> working: 过程中（更新阶段提示与计时）
+    working --> done: 检测到完成信号
+    done --> working: 新任务开始
+    working --> idle: 状态过期（长期无写入 / 过期文本）
+    idle --> off: 进程消失
+    working --> off: 进程消失
+    done --> off: 进程消失
+```
+
+每个 Provider 共享 `BaseProvider` 的几条铁律：
+
+- **基线（`started`）**：启动后的第一次 poll 只记录现场（如果当时正在执行，就把计时起点设为进行中事件的时间），**绝不**把历史完成当新完成推通知。顺带一个体验细节：基线时若最后状态是「完成」，状态记为 `idle` 并展示摘要，而不是假装「刚刚完成」。
+- **事件去重**：每个完成都带唯一 `event_id`（WorkBuddy 消息 id / Codex `turn_id` / Grok 条目 id / Cursor 任务序号），与 `last_event_id` 相同就不再触发；同一轮完成只弹一次。
+- **新鲜度窗口**：只有距现在足够近的完成才弹通知（WorkBuddy/Codex ≤ 20 秒，Grok ≤ 30 秒），避免启动或文件同步时把旧结论当新完成。
+- **过期保护**：长时间停在「进行中」但底层文件/条目早已不再更新的异常状态会自动回落为空闲并给出提示（WorkBuddy 600 秒、Codex 900 秒、Grok 300 秒 + CPU 低）。
+- **耗时计算**：`duration = 完成检测时刻 − 本轮开始时刻`（本轮 user 消息 / `task_started` / 最后 `user` 条目 / Cursor 首次高 CPU 时刻）。
+- **摘要清洗**：`clean_summary()` 去掉代码块、Markdown 符号、链接、表格分隔行，合并换行与空白，截断到 96 字符以内。
+
+### 4. UI 与通知层
+
+- **渲染**：全部自绘在 tkinter `Canvas` 上（无系统控件），窗口 `overrideredirect` + `-topmost`，用 `-transparentcolor` 抠出圆角；圆角矩形由四段圆弧离散点拼成（`smooth` 多边形在 Tk 里会鼓边）。
+- **DPI**：启动时 `SetProcessDpiAwareness`，所有尺寸按 `GetDpiForSystem()/96` 缩放，字体用负数字号（像素单位），高缩放下不糊不挤。
+- **节奏**：采样循环 450 ms 一次（`_poll`）；动画循环 80 ms 一次（`_tick`，负责执行中光环的呼吸、托盘菜单队列处理）。
+- **通知卡片**：独立无边框置顶 `Toplevel`，贴合主屏工作区右下角；160 ms 三次缓动滑入 + 透明度淡入，停留 7 秒，280 ms 滑出淡出。多条完成事件进队列依次展示。点击卡片会调用 `EnumWindows` 按 PID 找到应用主窗口并置前。
+- **托盘**：`pystray.Icon` 跑在守护线程里，菜单回调只向线程安全 `queue.Queue` 投递动作字符串（`toggle_visible` / `collapse` / `toggle_sound` / `toggle_auto` / `quit`），由 UI 线程在 `_tick` 中消费，避免跨线程操作 Tk。图标由 Pillow 程序化绘制（深色圆角方块 + 蓝色雷达环 + 绿色完成点），与 EXE 图标同源。
+- **托盘降级**：如果 `pystray`/`Pillow` 缺失或初始化失败，面板功能不受影响，错误写入 `tray_error.log`。
+
+### 5. 关键设计取舍
+
+| 决策 | 原因 |
+| --- | --- |
+| 读应用本地会话文件，而不是 hook/代理 | 零侵入、不需要注入或证书；缺点是格式随版本变化，需要每个应用单独适配 |
+| WorkBuddy 用收尾事件而非「助手消息后等待 N 秒」 | 模型思考可能沉默数十秒，单靠静默防抖必然误报；收尾事件是精确信号 |
+| Grok 用条目时间戳而非文件 mtime | 桌面端会后台重刷旧 blob 的 mtime，mtime 不代表活跃度 |
+| Cursor 坦诚用 CPU 启发式 | 本地没有任务状态可读；与其假装精确，不如在 UI、摘要文案、文档里都标注「可能已完成」 |
+| 完成通知带摘要与耗时 | 不用切窗口就能判断「是否值得马上看结果」 |
+| `✕` 隐藏到托盘而不是退出 | 监控工具要的是常驻；退出放在菜单里，避免误关后收不到完成通知 |
+| 纯标准库 + pystray/Pillow | 核心（进程采样、文件解析、tkinter UI）零依赖；只有托盘用两个纯 Python 包，打包后全部内置进 EXE |
+
+---
+
+## 五、离线自检
+
+`selftest.py` 不依赖真实应用，在临时目录里合成会话文件驱动各 Provider，验证状态迁移与通知次数：
+
+```bash
+py selftest.py
+```
+
+覆盖用例包括：
+
+- WorkBuddy：基线不通知 / 用户消息→执行中 / 中途说明沉默 14 秒不误报 / 工具调用 / 最终回答+收尾事件→完成且只通知一次 / 耗时从本轮 user 消息起算 / 旧格式会话防抖兜底 / 进程退出→未运行；
+- Codex：`task_started`→执行中；`task_complete`→完成+摘要+耗时；
+- Grok：用户消息 / 流式输出持续中 / 静默+CPU 低→完成 / `user-form`→等待输入不误报 / **陈旧 blob 刷新 mtime 不算执行中** / 按条目时间选真正活跃会话；
+- Cursor：持续高 CPU→执行中；回落 8 秒→完成且标注「可能已完成」。
+
+当前结果：`ALL PASS`（35 项断言）。
+
+---
+
+## 六、从源码运行与打包
+
+环境：Windows 10/11 x64，Python 3.10+（官方安装版，含 tkinter）。本机开发环境为 Python 3.12。
+
+```bash
+pip install pystray pillow pyinstaller   # 运行源码只需前两个；打包需 pyinstaller
+py build_icon.py                         # 生成多尺寸 agentwatch.ico（与托盘图标同源）
+py -m PyInstaller --noconfirm --clean --onefile --noconsole --name AgentWatch --icon agentwatch.ico agentwatch.py
+py selftest.py                           # 离线自检
+```
+
+生成物在 `dist/AgentWatch.exe`（单文件，约 19 MB）。打包后配置、日志、开机自启路径自动改为 EXE 所在目录。
+
+---
+
+## 七、目录结构
+
+```text
+AgentWatch/
+├─ AgentWatch.exe        # 发布在 Releases 的成品（不在 git 里）
+├─ agentwatch.py         # 入口：悬浮面板 / 迷你条 / 通知卡片 / 托盘 / 单实例 / 开机自启
+├─ providers.py          # ProcSampler + BaseProvider + 四个应用的 Provider
+├─ selftest.py           # 离线状态机自检（合成数据，不触碰真实应用）
+├─ build_icon.py         # 生成 agentwatch.ico / icon-preview.png
+├─ agentwatch.ico        # EXE 与托盘图标源文件
+├─ 启动.bat              # 优先启动 EXE，缺 EXE 时 pyw agentwatch.py
+├─ preview-panel.png     # 界面预览（面板）
+├─ preview-toast.png     # 界面预览（完成通知）
+├─ README.md             # 中文说明（本文件）
+├─ README_EN.md          # English overview
+├─ LICENSE               # MIT
+└─ .gitignore            # 忽略 config.json / 日志 / 构建产物
+```
+
+核心代码规模：`agentwatch.py` 约 36 KB、`providers.py` 约 31 KB、`selftest.py` 约 12 KB。
+
+---
+
+## 八、兼容性
+
+在以下版本上实测通过（Windows 11，系统缩放 225%，双屏）：
+
+| 应用 | 实测版本 | 备注 |
+| --- | --- | --- |
+| WorkBuddy | 5.13.1 | 会话格式以 `acp-terminal-state` / `context-usage` 收尾 |
+| ChatGPT（Codex 桌面端） | `OpenAI.Codex_26.1212.4238.0`（商店包，进程名 `ChatGPT`） | rollout 事件流 |
+| Grok Bot | 1.11.3 | `sand-client-persistence` blob 结构 `schemaVersion 1` |
+| Cursor | 3.32.25 | 仅 CPU 启发式 |
+
+应用升级后若修改了本地会话格式或进程名，需要同步调整 `providers.py` 中对应 Provider 的解析（WorkBuddy `_parse`、Codex `_parse`、Grok `_parse_file`、Cursor 阈值常量）。进程名在各类的 `proc_names` 里。
+
+---
+
+## 九、隐私
+
+- 所有数据都来自本机文件与进程 API，**程序没有任何网络请求代码**，不收集、不上传任何内容。
+- 读取的会话内容只用于：判断状态、在通知/面板上显示一行摘要。
+- 不在本地额外保存会话内容；`config.json` 只存窗口位置、折叠状态、提示音和通知时长。
+- 摘要只在本机窗口里渲染，程序退出即释放。
+
+---
+
+## 十、已知限制
+
+- **Grok Bot、Cursor 的完成属于推断**：Grok 依赖静默 10 秒 + CPU 回落；Cursor 只靠 CPU。WorkBuddy 与 ChatGPT 是事件级精确判定。
+- **只跟踪每个应用当前最活跃的一个会话**：同一应用同时开多个并行会话时，只反映最近活跃的那个。
+- **通知固定在主屏工作区右下角**；面板可拖到任意屏幕，但多屏位置记忆共用一套坐标系。
+- **WorkBuddy 旧版格式**（尾部无收尾事件）退回 4 秒防抖，可能被很长的思考停顿误触发一次；新格式不受影响。
+- 只支持 Windows（依赖 Toolhelp32、GetProcessTimes、`-transparentcolor` 等 Windows 特性）。
+
+---
+
+## 十一、Roadmap 思路
+
+- 增加「勿扰时段 / 仅后台通知」开关；
+- 完成通知支持原生 Windows Toast（而非自绘卡片）；
+- 为 Cursor 寻找更可靠的本地信号（如扩展端事件、窗口标题状态）替代 CPU 推断；
+- 多会话聚合视图与当日完成历史列表。
+
+---
+
+## License
+
+[MIT](LICENSE) © 2026 Will-Mojave
