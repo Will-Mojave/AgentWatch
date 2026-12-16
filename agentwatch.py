@@ -122,7 +122,7 @@ user32 = ctypes.windll.user32
 
 def set_dpi_aware():
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)   # PER_MONITOR_DPI_AWARE
     except Exception:
         try:
             user32.SetProcessDPIAware()
@@ -130,7 +130,38 @@ def set_dpi_aware():
             pass
 
 
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", _RECT), ("rcWork", _RECT), ("dwFlags", wt.DWORD)]
+
+
+try:
+    user32.MonitorFromPoint.argtypes = [_POINT, wt.DWORD]
+    user32.MonitorFromPoint.restype = wt.HMONITOR
+    user32.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.c_void_p]
+    user32.GetMonitorInfoW.restype = wt.BOOL
+except Exception:
+    pass
+
+try:
+    _shcore = ctypes.windll.shcore
+    _shcore.GetDpiForMonitor.argtypes = [wt.HMONITOR, ctypes.c_int,
+                                         ctypes.POINTER(wt.UINT), ctypes.POINTER(wt.UINT)]
+    _shcore.GetDpiForMonitor.restype = ctypes.c_long
+except Exception:
+    _shcore = None
+
+
 def get_dpi_scale():
+    """主屏（系统）DPI 缩放，作为兜底。"""
     try:
         dpi = user32.GetDpiForSystem()
         if dpi:
@@ -140,9 +171,54 @@ def get_dpi_scale():
     return 1.0
 
 
+def monitor_from_point(x, y, nearest=True):
+    """返回坐标所在（或最近）的显示器句柄；不在任何显示器上时返回 None。"""
+    try:
+        return user32.MonitorFromPoint(_POINT(int(x), int(y)), 2 if nearest else 0) or None
+    except Exception:
+        return None
+
+
+def monitor_work(hmon):
+    """某个显示器的可用工作区（排除任务栏）：(l, t, r, b)。"""
+    if not hmon:
+        return None
+    try:
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            r = mi.rcWork
+            return r.left, r.top, r.right, r.bottom
+    except Exception:
+        pass
+    return None
+
+
+def work_rect_at(x, y):
+    """离 (x, y) 最近的显示器的工作区；失败时退回主屏工作区。"""
+    wr = monitor_work(monitor_from_point(x, y, nearest=True))
+    if wr:
+        return wr
+    wa_l, wa_t, wa_r, wa_b = work_area()
+    return wa_l, wa_t, wa_r, wa_b
+
+
+def dpi_scale_at(x, y, fallback=None):
+    """(x, y) 所在显示器的 DPI 缩放（每显示器 DPI）。"""
+    h = monitor_from_point(x, y, nearest=True)
+    if h and _shcore is not None:
+        try:
+            dx, dy = wt.UINT(), wt.UINT()
+            if _shcore.GetDpiForMonitor(h, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0 and dx.value:
+                return dx.value / 96.0
+        except Exception:
+            pass
+    return fallback if fallback is not None else get_dpi_scale()
+
+
 def work_area():
     """主屏工作区（排除任务栏），返回 (l, t, r, b)。"""
-    r = wt.RECT()
+    r = _RECT()
     SPI_GETWORKAREA = 0x0030
     try:
         if user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(r), 0):
@@ -318,6 +394,8 @@ class AgentWatchApp:
     def __init__(self):
         self.cfg = load_cfg()
         self.scale = get_dpi_scale()
+        _wa = work_area()
+        self.toast_scale = dpi_scale_at(_wa[2] - 2, _wa[3] - 2, self.scale)
         self.providers = P.build_providers()
         self.sampler = P.ProcSampler()
         self.proc = {}
@@ -358,6 +436,9 @@ class AgentWatchApp:
     def S(self, v):
         return int(round(v * self.scale))
 
+    def TS(self, v):
+        return int(round(v * self.toast_scale))
+
     def _init_fonts(self):
         s = self.scale
         self.f_title = tkfont.Font(family="Segoe UI", size=-int(12 * s), weight="bold")
@@ -365,6 +446,10 @@ class AgentWatchApp:
         self.f_app = tkfont.Font(family="Microsoft YaHei UI", size=-int(13 * s), weight="bold")
         self.f_status = tkfont.Font(family="Microsoft YaHei UI", size=-int(11 * s))
         self.f_detail = tkfont.Font(family="Microsoft YaHei UI", size=-int(10 * s))
+        self._init_toast_fonts()
+
+    def _init_toast_fonts(self):
+        s = self.toast_scale
         self.f_t_title = tkfont.Font(family="Microsoft YaHei UI", size=-int(14 * s), weight="bold")
         self.f_t_meta = tkfont.Font(family="Microsoft YaHei UI", size=-int(10 * s))
         self.f_t_body = tkfont.Font(family="Microsoft YaHei UI", size=-int(11 * s))
@@ -379,7 +464,12 @@ class AgentWatchApp:
         # 迷你模式画布（折叠时显示）
         self.pill = tk.Canvas(self.root, width=self.S(PILL_W), height=self.S(PILL_H), bg=TRANSPARENT,
                               highlightthickness=0, bd=0)
+        self._draw_panel()
 
+    def _draw_panel(self):
+        """在当前 self.scale 下绘制面板和迷你胶囊的全部图元。
+        只清空/重画图元、不销毁画布，拖拽中途跨 DPI 重建时 Tk 的鼠标抓取才不会丢。"""
+        W, H = self.S(PANEL_W), self.S(PANEL_H)
         p = self.panel
         # 卡片背景 + 细边
         self.card_id = self._round_rect(p, 1, 1, W - 1, H - 1, self.S(16), fill=C_CARD, outline=C_CARD_BORDER, width=1)
@@ -432,7 +522,8 @@ class AgentWatchApp:
 
     # ---- Toast ----
     def _build_toast(self):
-        W, H = self.S(TOAST_W), self.S(100)
+        TS = self.TS
+        W, H = TS(TOAST_W), TS(100)
         self.toast_w, self.toast_h = W, H
         self.toast = tk.Toplevel(self.root)
         self.toast.overrideredirect(True)
@@ -446,20 +537,20 @@ class AgentWatchApp:
         c = tk.Canvas(self.toast, width=W, height=H, bg=TRANSPARENT, highlightthickness=0, bd=0)
         c.pack()
         self.toast_canvas = c
-        self._round_rect(c, 1, 1, W - 1, H - 1, self.S(14), fill=C_TOAST_BG, outline=C_TOAST_BORDER, width=1)
+        self._round_rect(c, 1, 1, W - 1, H - 1, TS(14), fill=C_TOAST_BG, outline=C_TOAST_BORDER, width=1)
         # 左侧强调色条
-        self.t_bar = c.create_rectangle(self.S(10), self.S(14), self.S(13), H - self.S(14), fill=C_WORK, outline="")
+        self.t_bar = c.create_rectangle(TS(10), TS(14), TS(13), H - TS(14), fill=C_WORK, outline="")
         self.t_dot = c.create_oval(0, 0, 0, 0, fill=C_WORK, outline="")
         self.t_title = c.create_text(0, 0, text="", anchor="w", font=self.f_t_title, fill=C_TOAST_TITLE)
-        self.t_time = c.create_text(W - self.S(16), 0, text="", anchor="e", font=self.f_t_meta, fill=C_TOAST_SUB)
+        self.t_time = c.create_text(W - TS(16), 0, text="", anchor="e", font=self.f_t_meta, fill=C_TOAST_SUB)
         self.t_meta = c.create_text(0, 0, text="", anchor="w", font=self.f_t_meta, fill=C_TOAST_SUB)
         self.t_line1 = c.create_text(0, 0, text="", anchor="w", font=self.f_t_body, fill=C_TOAST_BODY)
         self.t_line2 = c.create_text(0, 0, text="", anchor="w", font=self.f_t_body, fill=C_TOAST_BODY)
 
     def _toast_geometry(self, offset_px, alpha):
         wa_l, wa_t, wa_r, wa_b = work_area()
-        x = wa_r - self.toast_w - self.S(16) + offset_px
-        y = wa_b - self.toast_h - self.S(16)
+        x = wa_r - self.toast_w - self.TS(16) + offset_px
+        y = wa_b - self.toast_h - self.TS(16)
         self.toast.geometry("+%d+%d" % (int(x), int(y)))
         try:
             self.toast.attributes("-alpha", max(0.05, min(1.0, alpha)))
@@ -472,29 +563,29 @@ class AgentWatchApp:
         ev = self.toast_queue.pop(0)
         self.toast_active = {"ev": ev, "phase": "in", "t": time.time()}
         c = self.toast_canvas
-        S = self.S
+        TS = self.TS
         accent = ev.get("accent") or C_WORK
         c.itemconfigure(self.t_bar, fill=accent)
-        c.coords(self.t_dot, S(22), S(25), S(22) + S(8), S(25) + S(8))
+        c.coords(self.t_dot, TS(22), TS(25), TS(22) + TS(8), TS(25) + TS(8))
         c.itemconfigure(self.t_dot, fill=accent)
-        c.coords(self.t_title, S(38), S(25))
+        c.coords(self.t_title, TS(38), TS(25))
         c.itemconfigure(self.t_title, text="%s · 任务完成" % ev.get("app", ""))
-        c.coords(self.t_time, self.toast_w - S(16), S(25))
+        c.coords(self.t_time, self.toast_w - TS(16), TS(25))
         c.itemconfigure(self.t_time, text=time.strftime("%H:%M:%S", time.localtime(ev.get("at", time.time()))))
         meta = "点击定位到应用"
         if ev.get("duration") is not None:
             meta = "耗时 %s  ·  %s" % (fmt_dur(ev["duration"]), meta)
-        c.coords(self.t_meta, S(18), S(45))
+        c.coords(self.t_meta, TS(18), TS(45))
         c.itemconfigure(self.t_meta, text=meta)
-        lines = wrap_lines(ev.get("summary") or "任务已结束", self.f_t_body, self.toast_w - S(36), 2)
-        c.coords(self.t_line1, S(18), S(65))
+        lines = wrap_lines(ev.get("summary") or "任务已结束", self.f_t_body, self.toast_w - TS(36), 2)
+        c.coords(self.t_line1, TS(18), TS(65))
         c.itemconfigure(self.t_line1, text=lines[0] if lines else "")
-        c.coords(self.t_line2, S(18), S(82))
+        c.coords(self.t_line2, TS(18), TS(82))
         c.itemconfigure(self.t_line2, text=lines[1] if len(lines) > 1 else "")
         self._toast_alpha = 0.05
         self.toast.deiconify()
         self.toast.lift()
-        self._toast_geometry(self.S(26), 0.05)
+        self._toast_geometry(self.TS(26), 0.05)
         self.toast.after(16, self._toast_anim)
 
     def _toast_anim(self):
@@ -506,7 +597,7 @@ class AgentWatchApp:
             p = min(1.0, (now - a["t"]) / 0.16)
             ease = 1 - (1 - p) ** 3
             self._toast_alpha = 0.05 + 0.95 * ease
-            self._toast_geometry(int(self.S(26) * (1 - ease)), self._toast_alpha)
+            self._toast_geometry(int(self.TS(26) * (1 - ease)), self._toast_alpha)
             if p >= 1.0:
                 a["phase"] = "show"
                 a["t"] = now
@@ -523,7 +614,7 @@ class AgentWatchApp:
                 self.toast.after(120, self._toast_anim)
         elif a["phase"] == "out":
             p = min(1.0, (now - a["t"]) / 0.28)
-            self._toast_geometry(int(self.S(18) * p), 1.0 - p * 0.95)
+            self._toast_geometry(int(self.TS(18) * p), 1.0 - p * 0.95)
             if p >= 1.0:
                 self.toast.withdraw()
                 self.toast_active = None
@@ -542,6 +633,12 @@ class AgentWatchApp:
 
     # ---- 事件绑定 ----
     def _bind_events(self):
+        self._bind_canvas_events()
+        self._menu = tk.Menu(self.root, tearoff=0, font=self.f_small)
+        self.var_sound = tk.BooleanVar(value=bool(self.cfg.get("sound")))
+        self.var_auto = tk.BooleanVar(value=autostart_enabled())
+
+    def _bind_canvas_events(self):
         for canvas in (self.panel, self.pill):
             canvas.bind("<Button-1>", self._on_press)
             canvas.bind("<B1-Motion>", self._on_drag)
@@ -551,9 +648,97 @@ class AgentWatchApp:
         self.panel.bind("<Motion>", self._on_motion)
         self.panel.bind("<Leave>", self._on_leave)
         self.toast_canvas.bind("<Button-1>", lambda e: self._dismiss_toast(True))
-        self._menu = tk.Menu(self.root, tearoff=0, font=self.f_small)
-        self.var_sound = tk.BooleanVar(value=bool(self.cfg.get("sound")))
-        self.var_auto = tk.BooleanVar(value=autostart_enabled())
+
+    # ---- 多显示器 / 每显示器 DPI ----
+    def _cur_size(self):
+        if self.collapsed:
+            return self.S(PILL_W), self.S(PILL_H)
+        return self.S(PANEL_W), self.S(PANEL_H)
+
+    def _work_rect_at(self, x, y):
+        return work_rect_at(x, y)
+
+    def _clamp_to_monitor(self, nx, ny, cx, cy):
+        """把窗口左上角夹在光标所在显示器的工作区内，窗口始终完整可见。"""
+        ml, mt, mr, mb = self._work_rect_at(cx, cy)
+        w, h = self._cur_size()
+        nx = max(ml, min(max(ml, mr - w), nx))
+        ny = max(mt, min(max(mt, mb - h), ny))
+        return nx, ny
+
+    def _rebuild_panel(self, new_scale):
+        """DPI 变化时按新缩放重绘面板（字体、画布、所有坐标都是按当前 scale 生成的）。
+        清空图元原地重画而不是销毁画布：拖拽过程中跨屏重建时鼠标抓取不会中断。"""
+        x, y = getattr(self, "pos_x", 0), getattr(self, "pos_y", 0)
+        self.scale = new_scale
+        for wdg in (self.panel, self.pill):
+            try:
+                wdg.delete("all")
+            except Exception:
+                pass
+        self.panel.config(width=self.S(PANEL_W), height=self.S(PANEL_H))
+        self.pill.config(width=self.S(PILL_W), height=self.S(PILL_H))
+        self._init_fonts()
+        self._draw_panel()
+        if self.collapsed:
+            self._show_collapsed()
+        else:
+            self._show_expanded()
+        self._place(x, y)
+        try:
+            self.refresh_panel()
+        except Exception:
+            pass
+
+    def _cross_dpi(self, cx, cy, new_scale, base_x=None, base_y=None):
+        """按 (cx, cy) 处显示器的 DPI 重建面板，并保持光标在窗口内的相对位置不变。
+        (base_x, base_y) 是重建前（旧缩放下）窗口应在的左上角，缺省取当前位置。
+        返回 (wx, wy, gx, gy)：新的窗口左上角与光标在窗口内的偏移。"""
+        old = self.scale
+        if base_x is None:
+            base_x, base_y = self.pos_x, self.pos_y
+        gx = int(round((cx - base_x) * new_scale / old))
+        gy = int(round((cy - base_y) * new_scale / old))
+        self._rebuild_panel(new_scale)
+        return cx - gx, cy - gy, gx, gy
+
+    def _ensure_toast_scale(self):
+        """通知卡片固定弹在主屏右下角，按主屏 DPI 单独缩放。"""
+        wa_l, wa_t, wa_r, wa_b = work_area()
+        target = dpi_scale_at(wa_r - 2, wa_b - 2, self.toast_scale)
+        if abs(target - self.toast_scale) < 0.01:
+            return
+        self.toast_scale = target
+        self.toast_active = None
+        try:
+            self.toast.destroy()
+        except Exception:
+            pass
+        self._init_toast_fonts()
+        self._build_toast()
+        self.toast_canvas.bind("<Button-1>", lambda e: self._dismiss_toast(True))
+
+    def _move_and_sync(self, x, y):
+        """把面板放到 (x, y)，并按目标显示器 DPI 调整缩放后夹进工作区。"""
+        self._place(x, y)
+        pt = (x + 30, y + 20)
+        sc = dpi_scale_at(pt[0], pt[1], self.scale)
+        if abs(sc - self.scale) > 0.01:
+            self._rebuild_panel(sc)
+        nx, ny = self._clamp_to_monitor(x, y, pt[0], pt[1])
+        self._place(nx, ny)
+
+    def _sync_window_scale(self):
+        """轮询时兜底：窗口所在显示器 DPI 变了（或位置被系统挪动）就重新适配。"""
+        if getattr(self, "_press", None):
+            return
+        pt = (self.pos_x + 30, self.pos_y + 20)
+        sc = dpi_scale_at(pt[0], pt[1], self.scale)
+        if abs(sc - self.scale) > 0.01:
+            self._rebuild_panel(sc)
+            nx, ny = self._clamp_to_monitor(self.pos_x, self.pos_y, pt[0], pt[1])
+            self._place(nx, ny)
+        self._ensure_toast_scale()
 
     def _apply_layout_initial(self):
         wa_l, wa_t, wa_r, wa_b = work_area()
@@ -561,16 +746,18 @@ class AgentWatchApp:
             self._show_collapsed()
         else:
             self._show_expanded()
-        w = self.S(PILL_W) if self.collapsed else self.S(PANEL_W)
         x, y = self.cfg.get("x"), self.cfg.get("y")
         if x is None or y is None or not self._on_screen(x, y):
-            x = wa_r - w - self.S(20)
-            y = wa_t + self.S(48)
-        self._place(x, y)
-        self._place_w = w
+            sc = dpi_scale_at(wa_r - 2, wa_b - 2, self.scale)
+            w = int(round((PILL_W if self.collapsed else PANEL_W) * sc))
+            x = wa_r - w - int(round(20 * sc))
+            y = wa_t + int(round(48 * sc))
+        self._move_and_sync(x, y)
+        self._place_w = self._cur_size()[0]
 
     def _on_screen(self, x, y):
-        return (0 <= x < user32.GetSystemMetrics(0) - 60) and (0 <= y < user32.GetSystemMetrics(1) - 40)
+        """保存的位置是否还落在某台显示器上（支持副屏的负坐标）。"""
+        return monitor_from_point(x + 30, y + 20, nearest=False) is not None
 
     def _place(self, x, y):
         self.root.geometry("+%d+%d" % (int(x), int(y)))
@@ -580,25 +767,29 @@ class AgentWatchApp:
         self.pill.pack_forget()
         self.panel.pack()
         self.root.geometry("%dx%d" % (self.S(PANEL_W), self.S(PANEL_H)))
+        self.cfg["collapsed"] = False
         self.collapsed = False
 
     def _show_collapsed(self):
         self.panel.pack_forget()
         self.pill.pack()
         self.root.geometry("%dx%d" % (self.S(PILL_W), self.S(PILL_H)))
+        self.cfg["collapsed"] = True
         self.collapsed = True
 
     def _toggle_collapse(self):
-        wa_l, wa_t, wa_r, wa_b = work_area()
-        right = self.pos_x + (self.S(PILL_W) if self.collapsed else self.S(PANEL_W))
+        ml, mt, mr, mb = self._work_rect_at(self.pos_x + 30, self.pos_y + 20)
+        old_w, old_h = self._cur_size()
+        right = self.pos_x + old_w
         self.cfg["collapsed"] = not self.collapsed
         if self.collapsed:
             self._show_expanded()
         else:
             self._show_collapsed()
-        w = self.S(PILL_W) if self.collapsed else self.S(PANEL_W)
-        x = max(0, min(wa_r - w, right - w))
-        self._place(x, self.pos_y)
+        w, h = self._cur_size()
+        x = max(ml, min(mr - w, right - w))
+        nx, ny = self._clamp_to_monitor(x, self.pos_y, self.pos_x + 30, self.pos_y + 20)
+        self._place(nx, ny)
         self._save_cfg()
 
     def _save_cfg(self):
@@ -611,6 +802,7 @@ class AgentWatchApp:
     # ---- 鼠标 ----
     def _on_press(self, e):
         self._press = (e.x_root, e.y_root, self.pos_x, self.pos_y, e.x, e.y)
+        self._drag_last = (e.x_root, e.y_root)
         self._dragged = False
 
     def _on_drag(self, e):
@@ -618,20 +810,43 @@ class AgentWatchApp:
         dx, dy = e.x_root - px, e.y_root - py
         if abs(dx) + abs(dy) > 4:
             self._dragged = True
-        if self._dragged:
+        if not self._dragged:
+            return
+        # 光标跨到另一台 DPI 不同的显示器：按新显示器重建尺寸，并保持抓住的位置不跳。
+        # 拖拽过程中不做工作区夹取（否则窗口贴边停住、光标会跑出窗口，导致后续拖动/松开事件丢失），
+        # 统一在松开时按光标所在显示器夹取。
+        new_scale = dpi_scale_at(e.x_root, e.y_root, self.scale)
+        if abs(new_scale - self.scale) > 0.01:
+            wx, wy, gx, gy = self._cross_dpi(e.x_root, e.y_root, new_scale,
+                                             wx + dx, wy + dy)
+            px, py, ex, ey = e.x_root, e.y_root, gx, gy
+            self._press = (px, py, wx, wy, ex, ey)
+            nx, ny = wx, wy
+        else:
             nx, ny = wx + dx, wy + dy
-            # 至少保留一部分在屏幕内
-            sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
-            nx = max(-self.root.winfo_width() + 60, min(sw - 60, nx))
-            ny = max(0, min(sh - 40, ny))
-            self._place(nx, ny)
+        self._drag_last = (e.x_root, e.y_root)
+        self._place(nx, ny)
 
     def _on_release(self, e):
-        if self._dragged:
-            self._save_cfg()
-            self._press = None
-            return
+        if getattr(self, "_press", None):
+            try:
+                self.root.grab_release()
+            except Exception:
+                pass
+        dragged = getattr(self, "_dragged", False)
         self._press = None
+        if dragged:
+            cx, cy = e.x_root, e.y_root
+            # 松开前可能还有未处理的最后一点位移：用松开的坐标补齐窗口位置
+            lx, ly = getattr(self, "_drag_last", None) or (cx, cy)
+            nx, ny = self.pos_x + (cx - lx), self.pos_y + (cy - ly)
+            new_scale = dpi_scale_at(cx, cy, self.scale)
+            if abs(new_scale - self.scale) > 0.01:
+                nx, ny, _, _ = self._cross_dpi(cx, cy, new_scale, nx, ny)
+            nx, ny = self._clamp_to_monitor(nx, ny, cx, cy)
+            self._place(nx, ny)
+            self._save_cfg()
+            return
         if self.collapsed:
             self._toggle_collapse()
             return
@@ -701,8 +916,11 @@ class AgentWatchApp:
 
     def _reset_pos(self):
         wa_l, wa_t, wa_r, wa_b = work_area()
-        w = self.S(PILL_W) if self.collapsed else self.S(PANEL_W)
-        self._place(wa_r - w - self.S(20), wa_t + self.S(48))
+        sc = dpi_scale_at(wa_r - 2, wa_b - 2, self.scale)
+        w = int(round((PILL_W if self.collapsed else PANEL_W) * sc))
+        x = wa_r - w - int(round(20 * sc))
+        y = wa_t + int(round(48 * sc))
+        self._move_and_sync(x, y)
         self._save_cfg()
 
     # ---- 托盘（右下角通知区域） ----
@@ -822,6 +1040,10 @@ class AgentWatchApp:
             self.refresh_panel(now)
             if self.toast_queue and not self.toast_active:
                 self._show_next_toast()
+        except Exception:
+            pass
+        try:
+            self._sync_window_scale()
         except Exception:
             pass
         self.root.after(POLL_MS, self._poll)

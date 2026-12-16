@@ -28,7 +28,7 @@ AgentWatch does **not** hook, proxy, or modify any of the monitored apps. It is 
    - **Grok Bot**: `%APPDATA%/Grok Bot/sand-client-persistence/*.blob` — scans the `value.entries` log of the conversation with the newest *entry timestamp*, infers completion when assistant text has been quiet for ≥10 s and CPU has dropped.
    - **Cursor**: CPU-only heuristic (sustained ≥7% → working, ≤2% for 8 s → "probably done").
 3. **State machine** — every provider outputs `off / idle / working / done`; the first poll only establishes a baseline, and each completion is de-duplicated by event ID, so old history never triggers a false toast.
-4. **UI** — a borderless always-on-top tkinter card, a system-tray icon (pystray + Pillow), and a slide-in toast at the bottom-right of the primary work area.
+4. **UI** — a borderless always-on-top tkinter card, a system-tray icon (pystray + Pillow), and a slide-in toast at the bottom-right of the primary work area. Per-monitor DPI aware (`PER_MONITOR_DPI_AWARE`): the panel can be dragged across monitors, rescales to the target monitor's DPI while the grabbed point stays under the cursor, and snaps inside that monitor's work area on release.
 
 ## Usage
 
