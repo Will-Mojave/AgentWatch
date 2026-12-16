@@ -1,0 +1,48 @@
+# AgentWatch
+
+> A lightweight floating monitor for desktop AI agents on Windows.
+> It watches **WorkBuddy**, **ChatGPT (Codex desktop)**, **Grok Bot** and **Cursor** in real time,
+> shows whether each one is running / idle / working, and pops up a completion toast
+> (with a one-line summary and elapsed time) the moment an agent task finishes.
+
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4)](#requirements)
+[![Built with](https://img.shields.io/badge/built%20with-Python%203.12%20%2B%20tkinter-3776AB)](https://www.python.org/)
+[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+中文文档见 [README.md](README.md).
+
+## Screenshots
+
+![panel](preview-panel.png)
+
+## How it works
+
+AgentWatch does **not** hook, proxy, or modify any of the monitored apps. It is a pure local observer:
+
+1. **Process sampling** — `CreateToolhelp32Snapshot` enumerates processes, `GetProcessTimes` computes per-process CPU usage. This tells whether an app is running, and gives Cursor (which keeps no local transcript) a coarse busy/idle signal.
+2. **Local session parsing** — each provider tails the app's own local state files:
+   - **WorkBuddy**: `~/.workbuddy/projects/**/*.jsonl` — a turn is complete when the final assistant message is followed by the `acp-terminal-state` / `context-usage` closing events; intermediate narration messages (followed by `function_call`) stay *working*.
+   - **ChatGPT (Codex desktop)**: `~/.codex/sessions/**/rollout-*.jsonl` — `event_msg.task_started` / `event_msg.task_complete` (summary from `last_agent_message`).
+   - **Grok Bot**: `%APPDATA%/Grok Bot/sand-client-persistence/*.blob` — scans the `value.entries` log of the conversation with the newest *entry timestamp*, infers completion when assistant text has been quiet for ≥10 s and CPU has dropped.
+   - **Cursor**: CPU-only heuristic (sustained ≥7% → working, ≤2% for 8 s → "probably done").
+3. **State machine** — every provider outputs `off / idle / working / done`; the first poll only establishes a baseline, and each completion is de-duplicated by event ID, so old history never triggers a false toast.
+4. **UI** — a borderless always-on-top tkinter card, a system-tray icon (pystray + Pillow), and a slide-in toast at the bottom-right of the primary work area.
+
+## Usage
+
+1. Download `AgentWatch.exe` from [Releases](https://github.com/Will-Mojave/AgentWatch/releases/latest) and double-click it. No Python required.
+2. `—` collapses the panel into a mini pill; `✕` hides it to the system tray (monitoring continues, toasts still pop).
+3. Click a tray icon to toggle the panel; right-click it for show/hide, sound, autostart, quit.
+4. Click a row (or a toast) to bring the corresponding app window to the front.
+
+## Build from source
+
+```bash
+py build_icon.py
+py -m PyInstaller --noconfirm --clean --onefile --noconsole --name AgentWatch --icon agentwatch.ico agentwatch.py
+py selftest.py
+```
+
+## License
+
+[MIT](LICENSE)

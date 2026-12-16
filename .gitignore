@@ -1,0 +1,14 @@
+# runtime artifacts
+config.json
+tray_error.log
+__pycache__/
+*.pyc
+
+# build outputs (the EXE is published on GitHub Releases)
+build/
+dist/
+*.spec
+AgentWatch.exe
+
+# local temp
+.shots/
