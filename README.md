@@ -1,6 +1,6 @@
 # AgentWatch
 
-> 桌面 AI 智能体悬浮监控条 —— 一块常驻桌面角落的轻量面板，实时显示 **WorkBuddy / ChatGPT（Codex 桌面端）/ Grok Bot / Cursor** 是在干活、空闲还是没开；任何智能体任务一完成，屏幕右下角立刻弹出一张带**摘要 + 耗时**的通知卡片。
+> 桌面 AI 智能体悬浮监控条 —— 一块常驻桌面角落的轻量面板，实时显示 **WorkBuddy / ChatGPT（Codex 桌面端）/ Grok Bot / Cursor / Antigravity** 是在干活、空闲还是没开；任何智能体任务一完成，屏幕右下角立刻弹出一张带**摘要 + 耗时**的通知卡片。
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4)](#兼容性)
 [![Python](https://img.shields.io/badge/Python-3.10%2B%20(tkinter)-3776AB)](https://www.python.org/)
@@ -15,7 +15,7 @@
 
 ## 一、它解决什么问题：工作场景
 
-现在很多人同时开着好几个桌面智能体：WorkBuddy 在写报告、Codex（ChatGPT 桌面端）在改代码、Grok Bot 在查资料、Cursor 在跑重构。它们共同的痛点是——**发出指令后不知道它还在不在干、什么时候能干完，只能反复切窗口看**。
+现在很多人同时开着好几个桌面智能体：WorkBuddy 在写报告、Codex（ChatGPT 桌面端）在改代码、Grok Bot 在查资料、Cursor 在跑重构、Antigravity 在写代码。它们共同的痛点是——**发出指令后不知道它还在不在干、什么时候能干完，只能反复切窗口看**。
 
 AgentWatch 面向的就是这些场景：
 
@@ -40,7 +40,7 @@ WorkBuddy 中途会输出「我先看一下……」这类过程性说明，但�
 
 ## 二、功能特性
 
-- **四应用同屏监控**：WorkBuddy、ChatGPT（Codex 桌面端）、Grok Bot、Cursor，一行一个状态。
+- **五应用同屏监控**：WorkBuddy、ChatGPT（Codex 桌面端）、Grok Bot、Cursor、Antigravity（Google），一行一个状态。
 - **四态展示**：`未运行` / `空闲` / `执行中 + 实时计时 + 阶段提示` / `✓ 完成 HH:MM`。
 - **完成通知卡片**：右下角滑入，显示应用名、完成时间、耗时、摘要（最多两行）；点击卡片定位应用；连续完成自动排队。
 - **托盘常驻**：`✕` 隐藏到右下角托盘；托盘单击/双击切换面板；托盘右键菜单可显示/隐藏、迷你条模式、提示音开关、开机自启、退出。
@@ -48,7 +48,7 @@ WorkBuddy 中途会输出「我先看一下……」这类过程性说明，但�
 - **界面细节**：无边框圆角卡片、置顶、可拖动并记忆位置（多显示器间可自由拖拽，跨屏自动按该屏 DPI 缩放）、执行中呼吸光环、按钮悬停高亮、每显示器 DPI 感知（本机主屏 225% / 副屏 125% 都清晰且尺寸自适应）。
 - **零侵入、纯本地**：不 hook 进程、不抓包、不上传任何数据；只读各应用自己的本地会话文件 + 进程 CPU 时间。
 - **单文件 EXE**：`AgentWatch.exe` 约 19 MB，内置 Python 运行时与依赖，用户机器无需安装 Python。
-- **单实例**：重复启动不会出现第二个面板；离线自检脚本 `selftest.py` 覆盖所有状态迁移（54 项断言）。
+- **单实例**：重复启动不会出现第二个面板；离线自检脚本 `selftest.py` 覆盖所有状态迁移（68 项断言）。
 
 ---
 
@@ -100,6 +100,7 @@ flowchart LR
         A3["Codex 本地会话 rollout<br/>~/.codex/sessions/**/rollout-*.jsonl"]
         A3B["桌面端 ChatGPT 模式<br/>Codex/Logs 桌面日志 + sqlite/codex.db"]
         A4["Grok Bot 持久化<br/>AppData/Roaming/Grok Bot/.../*.blob"]
+        A5["Antigravity 会话摘要 + 回复正文<br/>~/.gemini/antigravity/conversation_summaries.db + brain/transcript"]
     end
 
     subgraph 采集层["Provider 层（每 450ms 轮询）"]
@@ -108,6 +109,7 @@ flowchart LR
         P2["CodexProvider"]
         P3["GrokProvider"]
         P4["CursorProvider<br/>CPU 启发式"]
+        P5["AntigravityProvider"]
     end
 
     subgraph 逻辑层["状态机（每个 Provider 各自维护）"]
@@ -125,8 +127,9 @@ flowchart LR
     A3 --> P2
     A3B --> P2
     A4 --> P3
-    P0 --> P1 & P2 & P3 & P4
-    P1 & P2 & P3 & P4 --> S
+    A5 --> P5
+    P0 --> P1 & P2 & P3 & P4 & P5
+    P1 & P2 & P3 & P4 & P5 --> S
     S -- "状态变化" --> U1
     S -- "完成事件" --> U2
     S -- "执行中数量" --> U3
@@ -145,7 +148,7 @@ flowchart LR
 
 ### 2. 各应用的信号解析
 
-四个应用的可观测性完全不同，所以每个应用一个 Provider，**能拿到显式事件的用事件，拿不到的才退回启发式**。
+五个应用的可观测性完全不同，所以每个应用一个 Provider，**能拿到显式事件的用事件，拿不到的才退回启发式**。
 
 | 应用 | 读取的本地文件 | 判定依据 | 判定精度 |
 | --- | --- | --- | --- |
@@ -153,6 +156,7 @@ flowchart LR
 | ChatGPT（Codex 桌面端） | Codex 模式：`~/.codex/sessions/**/rollout-*.jsonl`；ChatGPT 模式：`%LOCALAPPDATA%/Codex/Logs/**/codex-desktop-*.log` + `~/.codex/sqlite/codex.db` | `event_msg.task_started` / `task_complete`；或日志里本地 Work 会话路由的起止 + `local_thread_catalog` 的 `source_updated_at` | ✅ 事件级，精确 |
 | Grok Bot | `%APPDATA%/Grok Bot/sand-client-persistence/*.blob`（JSON，含 `value.entries`） | 条目类型 + 条目时间戳静默 + 进程 CPU | ⚠️ 启发式 |
 | Cursor | 无本地会话可读（3.x 会话在云端） | 进程 CPU 活动 | ⚠️ 纯推断 |
+| Antigravity（Google） | `~/.gemini/antigravity/conversation_summaries.db`（表 `conversation_summaries`）+ `brain/<会话id>/.system_generated/logs/transcript.jsonl` | `status` 为 `CASCADE_RUN_STATUS_RUNNING/BUSY/CANCELING` → 执行中；回到 `IDLE` → 完成，取 transcript 末条助手回复作摘要 | ✅ 事件级，精确 |
 
 下面逐个说明。
 
@@ -247,6 +251,30 @@ Grok Bot 桌面端把会话以 blob JSON 存在 `sand-client-persistence` 目录
 
 局限很明确：编译、装依赖等重 CPU 操作可能误报「可能已完成」；生成文本时若 CPU 不高也可能识别不到。阈值都在 `providers.py` 的 `CursorProvider` 类常量里，可自行调整。
 
+#### 2.5 Antigravity（Google）—— 会话摘要库的 status 字段 + transcript 正文
+
+Antigravity 桌面端（Antigravity Hub，进程名 `Antigravity.exe`）把每个会话的摘要写进本地 sqlite：`~/.gemini/antigravity/conversation_summaries.db` 的 `conversation_summaries` 表，每轮对话一行，关键字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `conversation_id` | 会话 id（与 `conversations/<id>.db`、`brain/<id>/` 对应） |
+| `status` | `CASCADE_RUN_STATUS_*`：`RUNNING` / `BUSY` / `CANCELING` 表示正在执行，`IDLE` 表示空闲/本轮结束 |
+| `last_user_input_time` | 本轮用户消息时间 = **轮次起点**，也用于区分同一会话的不同轮次 |
+| `last_modified_time` | 本轮最后一次更新（完成时即回复落库时刻） |
+| `step_count` | 本轮累计步骤数（完成时通常 ≥ 2） |
+| `title` / `preview` | 会话标题（模型自动生成） |
+
+实测一轮真实对话（18:39:23 发问 → 18:39:31 回答完）：新行出现时 `status=CASCADE_RUN_STATUS_RUNNING`、`step_count=1`、`last_modified_time = last_user_input_time`；8 秒后 `status=CASCADE_RUN_STATUS_IDLE`、`step_count=2`、`last_modified_time` 刷新为完成时刻。
+
+判定规则（每 0.5 秒只读查询一次，数据库以 `mode=ro` 打开，不干扰应用写入）：
+
+1. **执行中**：取 `last_modified_time` 最新且 `status ∈ {RUNNING, BUSY, CANCELING, PENDING}` 的行 → 执行中，计时起点取该行的 `last_user_input_time`；过程中 `step_count`/`last_modified_time` 变化只刷新状态，不重复通知。
+2. **完成**：跟踪中的这一行 `status` 回到 `IDLE` → 本轮完成。`event_id = ag:<conversation_id>:<last_user_input_time>` 去重；耗时从用户输入时刻算到完成时刻。
+3. **摘要**：读取 `brain/<conversation_id>/.system_generated/logs/transcript.jsonl` 尾部，取最后一条 `source=MODEL`、`type=PLANNER_RESPONSE`、无 `tool_calls` 的 `content`（真正的最终回答；中间带工具调用的步骤与 `GENERIC` 工具结果会被跳过），用 `clean_summary()` 清洗成一行。文件缺失/尚未落盘时退回会话标题。
+4. **漏看 RUNNING 的兜底**：如果一轮对话在两次轮询之间就结束了（或只看到 `IDLE`），只要 `last_user_input_time` 变了、`step_count ≥ 2` 且 `last_modified_time` 在 30 秒内，同样计为一次完成（新出现的会话行也按这条处理）。
+5. **基线 / 过期**：启动时进行中的会话直接显示「执行中」但不通知，等它结束再通知；历史 `IDLE` 行只展示最近标题。停在 `RUNNING` 超过 30 分钟无更新则回落空闲并提示「上次会话未正常收尾」。
+6. 进程退出 → 未运行并清空跟踪状态，下次启动重新建立基线。
+
 ### 3. 状态机：如何把连续信号变成「一次完成」事件
 
 ```mermaid
@@ -267,10 +295,10 @@ stateDiagram-v2
 每个 Provider 共享 `BaseProvider` 的几条铁律：
 
 - **基线（`started`）**：启动后的第一次 poll 只记录现场（如果当时正在执行，就把计时起点设为进行中事件的时间），**绝不**把历史完成当新完成推通知。顺带一个体验细节：基线时若最后状态是「完成」，状态记为 `idle` 并展示摘要，而不是假装「刚刚完成」。
-- **事件去重**：每个完成都带唯一 `event_id`（WorkBuddy 消息 id / Codex `turn_id` / ChatGPT 云端会话 `会话 id + source_updated_at` / Grok 条目 id / Cursor 任务序号），与 `last_event_id` 相同就不再触发；同一轮完成只弹一次。
+- **事件去重**：每个完成都带唯一 `event_id`（WorkBuddy 消息 id / Codex `turn_id` / ChatGPT 云端会话 `会话 id + source_updated_at` / Grok 条目 id / Cursor 任务序号 / Antigravity `会话 id + last_user_input_time`），与 `last_event_id` 相同就不再触发；同一轮完成只弹一次。
 - **新鲜度窗口**：只有距现在足够近的完成才弹通知（WorkBuddy/Codex ≤ 20 秒，Grok ≤ 30 秒），避免启动或文件同步时把旧结论当新完成。
 - **过期保护**：长时间停在「进行中」但底层文件/条目早已不再更新的异常状态会自动回落为空闲并给出提示（WorkBuddy 600 秒、Codex 900 秒、Grok 300 秒 + CPU 低）。
-- **耗时计算**：`duration = 完成检测时刻 − 本轮开始时刻`（本轮 user 消息 / `task_started` / 最后 `user` 条目 / Cursor 首次高 CPU 时刻）。
+- **耗时计算**：`duration = 完成检测时刻 − 本轮开始时刻`（本轮 user 消息 / `task_started` / 最后 `user` 条目 / Cursor 首次高 CPU 时刻 / Antigravity `last_user_input_time`）。
 - **摘要清洗**：`clean_summary()` 去掉代码块、Markdown 符号、链接、表格分隔行，合并换行与空白，截断到 96 字符以内。
 
 ### 4. UI 与通知层
@@ -310,9 +338,10 @@ py selftest.py
 - Codex：`task_started`→执行中；`task_complete`→完成+摘要+耗时；
 - ChatGPT 桌面端（云端会话）：基线不通知 / 本地 Work 会话路由创建→执行中（计时从路由时间起）/ 目录已刷新但路由未结束→收尾中不抢跑 / 路由取消→完成+清洗后的会话标题+耗时 / 不重复通知 / 完成态保持后回落 / 路由先取消目录未同步→宽限兜底完成 / `statusAfter=active-tpp-turn` 日志驱动执行中 / 启动时正在执行→回读日志尾部识别 / 进程退出→未运行；
 - Grok：用户消息 / 流式输出持续中 / 静默+CPU 低→完成 / `user-form`→等待输入不误报 / **陈旧 blob 刷新 mtime 不算执行中** / 按条目时间选真正活跃会话；
-- Cursor：持续高 CPU→执行中；回落 8 秒→完成且标注「可能已完成」。
+- Cursor：持续高 CPU→执行中；回落 8 秒→完成且标注「可能已完成」；
+- Antigravity：基线不通知 / `status=RUNNING`→执行中且计时从 `last_user_input_time` 起 / 过程中不重复通知 / 回到 `IDLE`→完成+1 个通知+取 transcript 末条助手回复作摘要+耗时正确 / 同一轮不重复通知 / 完成态保持后回落 / 没看到 RUNNING 的快速完成轮次补报 / 无 transcript 退回标题 / 超过新鲜窗口不补弹 / 启动时进行中→执行中且完成后通知 / 进程退出→未运行。
 
-当前结果：`ALL PASS`（54 项断言）。
+当前结果：`ALL PASS`（68 项断言）。
 
 ---
 
@@ -337,7 +366,7 @@ py selftest.py                           # 离线自检
 AgentWatch/
 ├─ AgentWatch.exe        # 发布在 Releases 的成品（不在 git 里）
 ├─ agentwatch.py         # 入口：悬浮面板 / 迷你条 / 通知卡片 / 托盘 / 单实例 / 开机自启
-├─ providers.py          # ProcSampler + BaseProvider + 四个应用的 Provider
+├─ providers.py          # ProcSampler + BaseProvider + 五个应用的 Provider
 ├─ selftest.py           # 离线状态机自检（合成数据，不触碰真实应用）
 ├─ build_icon.py         # 生成 agentwatch.ico / icon-preview.png
 ├─ agentwatch.ico        # EXE 与托盘图标源文件
@@ -349,7 +378,7 @@ AgentWatch/
 └─ .gitignore            # 忽略 config.json / 日志 / 构建产物
 ```
 
-核心代码规模：`agentwatch.py` 约 44 KB、`providers.py` 约 45 KB、`selftest.py` 约 18 KB。
+核心代码规模：`agentwatch.py` 约 44 KB、`providers.py` 约 53 KB、`selftest.py` 约 22 KB。
 
 ---
 
@@ -363,8 +392,9 @@ AgentWatch/
 | ChatGPT（Codex 桌面端） | `OpenAI.Codex_26.1212.4238.0`（商店包，进程名 `ChatGPT`） | 双通道：Codex 模式读 rollout 事件流；ChatGPT 模式读桌面日志里的本地 Work 会话路由 + `sqlite/codex.db` 会话目录 |
 | Grok Bot | 1.11.3 | `sand-client-persistence` blob 结构 `schemaVersion 1` |
 | Cursor | 3.32.25 | 仅 CPU 启发式 |
+| Antigravity（Google） | 2.41.1（Antigravity Hub，语言服务器 2.35.2） | 读 `~/.gemini/antigravity` 的摘要 sqlite + brain transcript；实测一轮真实对话的 RUNNING → IDLE 迁移与摘要提取 |
 
-应用升级后若修改了本地会话格式或进程名，需要同步调整 `providers.py` 中对应 Provider 的解析（WorkBuddy `_parse`、Codex `_parse`、Grok `_parse_file`、Cursor 阈值常量）。进程名在各类的 `proc_names` 里。
+应用升级后若修改了本地会话格式或进程名，需要同步调整 `providers.py` 中对应 Provider 的解析（WorkBuddy `_parse`、Codex `_parse`、Grok `_parse_file`、Cursor 阈值常量、Antigravity `_read_rows` / `_final_text`）。进程名在各类的 `proc_names` 里。
 
 ---
 
@@ -381,6 +411,7 @@ AgentWatch/
 
 - **Grok Bot、Cursor 的完成属于推断**：Grok 依赖静默 10 秒 + CPU 回落；Cursor 只靠 CPU。WorkBuddy 与 ChatGPT 是事件级精确判定。
 - **ChatGPT 云端会话依赖桌面端内部日志与本地会话目录**：这些不是公开接口，OpenAI 更新桌面端后字段/路径可能变化（已按 26.1212 适配，并提供「日志缺失时只靠会话目录刷新报完成」的降级路径）；若未来完全改动，回退为只显示空闲、不误报。
+- **Antigravity 依赖本地摘要库与 brain transcript 的内部结构**：`conversation_summaries.db` 的 `status` / `last_user_input_time` 与 `brain/.../transcript.jsonl` 都不是公开接口，Google 更新 Antigravity 后可能变化（已按 2.41.1 适配并实测）；读不到数据库时只显示运行/空闲不误报，取不到 transcript 时退回会话标题。
 - **只跟踪每个应用当前最活跃的一个会话**：同一应用同时开多个并行会话时，只反映最近活跃的那个。
 - **通知固定在主屏工作区右下角**（按主屏 DPI 缩放）；面板可拖到任意显示器并按该屏 DPI 自适应，位置以物理像素记录在 `config.json`。
 - **WorkBuddy 旧版格式**（尾部无收尾事件）退回 4 秒防抖，可能被很长的思考停顿误触发一次；新格式不受影响。

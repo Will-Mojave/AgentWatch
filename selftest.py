@@ -369,6 +369,110 @@ for i in range(18):
 check(st["state"] == "done" and len(ev_all) == 1, "CPU 回落持续 8s -> done + 1 个通知")
 check(ev_all and "可能已完成" in ev_all[0]["summary"], "Cursor 摘要标明是推断结果")
 
+# ------------------------------------------------------------------ Antigravity
+print("[Antigravity]")
+ag = P.AntigravityProvider()
+ag.base = os.path.join(FAKE, "antigravity")
+ag.db_path = os.path.join(ag.base, "conversation_summaries.db")
+ag.brain_dir = os.path.join(ag.base, "brain")
+os.makedirs(ag.base, exist_ok=True)
+proc_ag = {"antigravity": {"pids": [5], "cpu": 0.0}}
+at0 = t0
+con = sqlite3.connect(ag.db_path)
+con.execute("create table conversation_summaries (conversation_id text primary key, title text, preview text, "
+            "step_count integer, last_modified_time text, status text, not_fully_idle integer, "
+            "last_user_input_time text)")
+con.commit()
+
+
+def ag_iso(ts):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ts)) + ".1930853+00:00"
+
+
+def ag_set(cid, title, steps, lmt, status, lui, preview=None):
+    con.execute("insert or replace into conversation_summaries values (?,?,?,?,?,?,?,?)",
+                (cid, title, preview if preview is not None else title, steps, ag_iso(lmt), status, 0, ag_iso(lui)))
+    con.commit()
+
+
+def ag_transcript(cid, lines):
+    path = os.path.join(ag.brain_dir, cid, ".system_generated", "logs", "transcript.jsonl")
+    jl(path, lines)
+
+
+CID = "11111111-2222-3333-4444-555555555555"
+# 历史会话（IDLE）作基线
+ag_set(CID, "历史会话标题", 12, at0 - 3600, "CASCADE_RUN_STATUS_IDLE", at0 - 3610)
+st, ev = ag.poll(at0, proc_ag)
+check(st["state"] == "idle" and not ev and "历史会话标题" in st["summary"], "启动基线：历史会话不通知，展示最近标题")
+
+# 新一轮开始：status 变 RUNNING，last_user_input_time 即轮次起点
+ts_in = at0 + 5
+ag_set(CID, "历史会话标题", 13, ts_in, "CASCADE_RUN_STATUS_RUNNING", ts_in)
+st, ev = ag.poll(at0 + 5.3, proc_ag)
+check(st["state"] == "working" and not ev, "status=RUNNING -> 执行中")
+check(st["since"] is not None and abs(st["since"] - ts_in) < 0.5, "计时从 last_user_input_time 起算")
+
+# 过程中 step_count 增长、last_modified_time 刷新
+ag_set(CID, "历史会话标题", 14, at0 + 11, "CASCADE_RUN_STATUS_RUNNING", ts_in)
+st, ev = ag.poll(at0 + 11.2, proc_ag)
+check(st["state"] == "working" and not ev and st["note"] == "执行中", "过程中持续执行中、不重复通知")
+
+# 完成：status 回到 IDLE，transcript 末条助手回复作摘要
+ts_done = at0 + 20
+ag_set(CID, "图片 Token 对比", 15, ts_done, "CASCADE_RUN_STATUS_IDLE", ts_in)
+ag_transcript(CID, [
+    {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+     "created_at": "2026-12-16T10:39:23Z", "content": "<USER_REQUEST>问题</USER_REQUEST>"},
+    {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "",
+     "tool_calls": [{"name": "search_web"}]},
+    {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+     "content": "## 结论\n图片比文字更费 token"},
+])
+st, ev = ag.poll(at0 + 20.4, proc_ag)
+check(st["state"] == "done" and len(ev) == 1, "status 回到 IDLE -> done + 1 个通知")
+check(ev and "图片比文字更费 token" in ev[0]["summary"], "摘要取 brain/transcript 最后一条助手回复（而非自动标题）")
+check(ev and ev[0]["duration"] is not None and abs(ev[0]["duration"] - (20.4 - 5)) < 1.0, "耗时从用户输入时刻起算")
+st, ev = ag.poll(at0 + 21.0, proc_ag)
+check(st["state"] == "done" and not ev, "同一轮不重复通知")
+st, ev = ag.poll(at0 + 45.0, proc_ag)
+check(st["state"] == "idle" and not ev, "完成态保持 20s 后回落 idle")
+
+# 两次轮询之间就结束的一轮（开始即完成）：轮次签名变化 + 新鲜 + ≥2 步
+ts_in2, ts_done2 = at0 + 50, at0 + 58
+ag_set(CID, "图片 Token 对比", 17, ts_done2, "CASCADE_RUN_STATUS_IDLE", ts_in2)
+st, ev = ag.poll(at0 + 58.5, proc_ag)
+check(st["state"] == "done" and len(ev) == 1 and abs(ev[0]["duration"] - 8.5) < 1.0,
+      "没看到 RUNNING 的快速完成轮次也能补报")
+
+# 新会话 + 无 transcript -> 用标题兜底
+CID2 = "22222222-2222-3333-4444-555555555555"
+ag_set(CID2, "新会话标题", 2, at0 + 62, "CASCADE_RUN_STATUS_IDLE", at0 + 60)
+st, ev = ag.poll(at0 + 62.5, proc_ag)
+check(st["state"] == "done" and len(ev) == 1 and "新会话标题" in ev[0]["summary"],
+      "新会话完成没有 transcript 时退回会话标题")
+
+# 陈旧的已完成轮次（超过 30s）只更新状态、不补报
+ts_in3, ts_done3 = at0 + 70, at0 + 71
+ag_set(CID, "更新标题", 19, ts_done3, "CASCADE_RUN_STATUS_IDLE", ts_in3)
+st, ev = ag.poll(at0 + 110, proc_ag)
+check(not ev and st["state"] == "idle", "超过新鲜窗口的完成不补弹通知")
+
+# 启动时正在执行 -> 直接 working；完成后照常通知
+ag2 = P.AntigravityProvider()
+ag2.base, ag2.db_path, ag2.brain_dir = ag.base, ag.db_path, ag.brain_dir
+t_start = at0 + 200
+ag_set(CID, "更新标题", 21, t_start, "CASCADE_RUN_STATUS_RUNNING", t_start)
+st, ev = ag2.poll(t_start + 0.5, proc_ag)
+check(st["state"] == "working" and not ev, "启动时已在执行中 -> 直接显示执行中、不通知")
+ag_set(CID, "更新标题", 22, t_start + 6, "CASCADE_RUN_STATUS_IDLE", t_start)
+st, ev = ag2.poll(t_start + 6.5, proc_ag)
+check(st["state"] == "done" and len(ev) == 1, "启动时进行中的会话完成后正常通知")
+st, ev = ag2.poll(t_start + 7.0, {})
+check(st["state"] == "off" and not ev, "进程退出 -> 未运行")
+
+con.close()
+
 # ------------------------------------------------------------------ clean
 print()
 print("ALL PASS" if ok else "SOME FAILED")

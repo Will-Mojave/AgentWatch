@@ -9,6 +9,9 @@ AgentWatch 数据采集层。
                  以及 ~/.codex/sqlite/codex.db 的 local_thread_catalog（完成时刷新标题与时间）
   - Grok Bot   : 解析 ~/AppData/Roaming/Grok Bot/sand-client-persistence/*.blob 的 entries
   - Cursor     : 无本地可读的会话状态，用进程 CPU 活动推断（忙 -> 空闲 = 可能完成）
+  - Antigravity: 读 ~/.gemini/antigravity/conversation_summaries.db 的 conversation_summaries
+                 （status=RUNNING/BUSY/CANCELING -> 执行中；回到 IDLE 即完成，取 brain 下的
+                 transcript.jsonl 最后一条助手回复作为摘要，标题兜底）
 
 每个 Provider.poll(now, proc) 返回 (status_dict, events)。
 events 是本次轮询新产生的完成事件列表：{key, app, summary, duration, at}
@@ -1128,5 +1131,227 @@ class CursorProvider(BaseProvider):
         return self.out(), events
 
 
+# --------------------------------------------------------------------------
+# Google Antigravity（Antigravity Hub）
+# --------------------------------------------------------------------------
+
+
+class AntigravityProvider(BaseProvider):
+    """Google Antigravity 桌面端。
+
+    本地状态：`~/.gemini/antigravity/conversation_summaries.db` 表 `conversation_summaries`
+    每轮对话一行，`status` 取值为 CASCADE_RUN_STATUS_*：RUNNING/BUSY/CANCELING 表示执行中，
+    回到 IDLE 即本轮完成；`last_user_input_time` 标识轮次，`last_modified_time` 为最后更新时刻。
+    完成的回复正文在 `brain/<conversation_id>/.system_generated/logs/transcript.jsonl` 的
+    最后一条 PLANNER_RESPONSE（无 tool_calls）里，取不到时退回会话标题。
+    """
+
+    key = "antigravity"
+    name = "Antigravity"
+    proc_names = ("antigravity",)
+    accent = "#FF9E64"
+
+    POLL_EVERY = 0.5
+    FRESH_DONE = 30.0         # 完成事件超过这么久就不弹通知
+    DONE_HOLD = 20.0
+    STALE_WORKING = 1800.0    # 停在执行中却长时间无更新 -> 回落空闲
+
+    WORKING_STATUS = (
+        "CASCADE_RUN_STATUS_RUNNING",
+        "CASCADE_RUN_STATUS_BUSY",
+        "CASCADE_RUN_STATUS_CANCELING",
+        "CASCADE_RUN_STATUS_PENDING",
+    )
+
+    def __init__(self):
+        super().__init__()
+        self.base = os.path.join(HOME, ".gemini", "antigravity")
+        self.db_path = os.path.join(self.base, "conversation_summaries.db")
+        self.brain_dir = os.path.join(self.base, "brain")
+        self._next = 0.0
+        self._loaded = False      # 是否已用成功的首次读取建立基线
+        self._seen = {}           # conversation_id -> 轮次签名（last_user_input_time）
+        self._active = None       # {"cid", "sig", "since", "lmt"}
+
+    def _read_rows(self):
+        if not os.path.exists(self.db_path):
+            return None
+        try:
+            uri = "file:%s?mode=ro" % self.db_path.replace("\\", "/").replace("?", "%3f").replace("#", "%23")
+            con = sqlite3.connect(uri, uri=True, timeout=0.05)
+            try:
+                rows = con.execute(
+                    "select conversation_id, title, preview, step_count, last_modified_time, status, "
+                    "not_fully_idle, last_user_input_time from conversation_summaries "
+                    "order by last_modified_time desc limit 30").fetchall()
+            finally:
+                con.close()
+        except Exception:
+            return None
+        out = []
+        for cid, title, preview, steps, lmt, status, _nfi, lui in rows:
+            lmt_ts = _iso_to_ts(lmt or "")
+            if not cid or not lmt_ts or lmt_ts <= 0:
+                continue
+            st = (status or "").upper()
+            out.append({
+                "cid": cid,
+                "title": clean_summary(title or ""),
+                "preview": clean_summary(preview or ""),
+                "steps": steps or 0,
+                "lmt": lmt_ts,
+                "lui": _iso_to_ts(lui or "") or 0.0,
+                "status": st,
+                "working": st in self.WORKING_STATUS,
+            })
+        return out
+
+    @staticmethod
+    def _sig(r):
+        return r["lui"] if r["lui"] > 0 else r["lmt"]
+
+    def _final_text(self, cid):
+        """会话最后一轮助手回复的正文（清洗后一行）。"""
+        p = os.path.join(self.brain_dir, cid, ".system_generated", "logs", "transcript.jsonl")
+        if not os.path.exists(p):
+            return ""
+        text = _read_tail(p, 96 * 1024)
+        for o in _iter_json_lines_back(text, 80):
+            if o.get("source") != "MODEL" or o.get("type") != "PLANNER_RESPONSE":
+                continue
+            if o.get("tool_calls"):
+                continue
+            s = clean_summary(o.get("content") or "")
+            if s:
+                return s
+        return ""
+
+    def _summary_for(self, row):
+        s = self._final_text(row["cid"]) if row else ""
+        if s:
+            return s
+        if row:
+            return row["title"] or row["preview"] or "已完成回复"
+        return "已完成回复"
+
+    def _poll(self, now, proc):
+        events = []
+        running, _, _ = self._cpu_of(proc, self.proc_names)
+        if not running:
+            self._off()
+            self._loaded = False
+            self._seen.clear()
+            self._active = None
+            self._next = 0.0
+            return self.out(), events
+        if now < self._next:
+            return self.out(), events
+        self._next = now + self.POLL_EVERY
+        rows = self._read_rows()
+        if rows is None:
+            # 读不到数据库（应用刚启动 / 文件被锁）：若此前从未读到过就当空闲，否则维持现状
+            if not self._loaded and self.state == "off":
+                self._idle(now)
+            return self.out(), events
+
+        # ---- 基线：只记录现场，不产生通知 ----
+        if not self._loaded:
+            self._loaded = True
+            for r in rows:
+                self._seen[r["cid"]] = self._sig(r)
+            work = [r for r in rows if r["working"]]
+            if work:
+                w = max(work, key=lambda r: r["lmt"])
+                self._active = {"cid": w["cid"], "sig": self._sig(w),
+                                "since": w["lui"] or w["lmt"], "lmt": w["lmt"]}
+                self._working(now, self._active["since"])
+                self.note = "处理中"
+                return self.out(), events
+            top = rows[0]
+            if not self.last_summary:
+                self.last_summary = top["title"] or top["preview"] or ""
+            self._idle(now)
+            return self.out(), events
+
+        work = [r for r in rows if r["working"]]
+        working_row = max(work, key=lambda r: r["lmt"]) if work else None
+        done = None
+
+        # ---- 跟踪中的这一轮是否结束 ----
+        if self._active is not None:
+            a = self._active
+            still = (working_row is not None and working_row["cid"] == a["cid"]
+                     and self._sig(working_row) == a["sig"])
+            if still:
+                a["lmt"] = working_row["lmt"]
+                if now - working_row["lmt"] > self.STALE_WORKING:
+                    self._active = None
+                    self._idle(now, "上次会话未正常收尾")
+                    return self.out(), events
+            else:
+                arow = next((r for r in rows if r["cid"] == a["cid"]), None)
+                self._active = None
+                if arow is not None:
+                    ts = min(arow["lmt"], now) if arow["lmt"] else now
+                    eid = "ag:%s:%s" % (arow["cid"], self._sig(arow))
+                    done = (ts, eid, self._summary_for(arow), a["since"])
+                    self._seen[arow["cid"]] = self._sig(arow)
+                else:
+                    self._seen.pop(a["cid"], None)
+
+        if done is not None:
+            ts, eid, summary, since_hint = done
+            if (now - ts) <= self.FRESH_DONE:
+                self._done(now, eid, summary, events, msg_time=ts, since_hint=since_hint)
+            else:
+                self.last_event_id = eid
+                self.last_summary = summary or self.last_summary
+                self.state = "idle"
+                self.done_at = ts
+                self.working_since = None
+                self.note = ""
+
+        # ---- 正在执行的会话 ----
+        if working_row is not None:
+            w = working_row
+            if not (self._active and self._active["cid"] == w["cid"]):
+                self._active = {"cid": w["cid"], "sig": self._sig(w),
+                                "since": w["lui"] or w["lmt"], "lmt": w["lmt"]}
+            self._seen[w["cid"]] = self._sig(w)
+            self._working(now, self._active["since"])
+            self.note = "处理中" if w["steps"] <= 1 else "执行中"
+            return self.out(), events
+        if done is not None and events:
+            return self.out(), events
+
+        # ---- 两次轮询之间就结束的一轮：轮次签名变了且最后更新很新 ----
+        cand = None
+        for r in rows[:10]:
+            s = self._sig(r)
+            prev = self._seen.get(r["cid"])
+            if prev == s:
+                continue
+            self._seen[r["cid"]] = s
+            if r["working"] or r["steps"] < 2:
+                continue
+            if (now - r["lmt"]) <= self.FRESH_DONE:
+                if cand is None or r["lmt"] > cand[0]:
+                    eid = "ag:%s:%s" % (r["cid"], s)
+                    cand = (r["lmt"], eid, self._summary_for(r), r["lui"] if r["lui"] > 0 else r["lmt"])
+        if cand is not None:
+            ts, eid, summary, since_hint = cand
+            self._done(now, eid, summary, events, msg_time=ts, since_hint=since_hint)
+            return self.out(), events
+
+        # ---- 空闲 / 完成态保持 ----
+        if self.state == "done" and self.done_at and (now - self.done_at) <= self.DONE_HOLD:
+            return self.out(), events
+        if rows and not self.last_summary:
+            self.last_summary = rows[0]["title"] or rows[0]["preview"] or ""
+        self._idle(now)
+        return self.out(), events
+
+
 def build_providers():
-    return [WorkBuddyProvider(), CodexProvider(), GrokProvider(), CursorProvider()]
+    return [WorkBuddyProvider(), CodexProvider(), GrokProvider(), CursorProvider(),
+            AntigravityProvider()]

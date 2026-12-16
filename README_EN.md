@@ -1,7 +1,7 @@
 # AgentWatch
 
 > A lightweight floating monitor for desktop AI agents on Windows.
-> It watches **WorkBuddy**, **ChatGPT (Codex desktop)**, **Grok Bot** and **Cursor** in real time,
+> It watches **WorkBuddy**, **ChatGPT (Codex desktop)**, **Grok Bot**, **Cursor** and **Antigravity** in real time,
 > shows whether each one is running / idle / working, and pops up a completion toast
 > (with a one-line summary and elapsed time) the moment an agent task finishes.
 
@@ -27,6 +27,7 @@ AgentWatch does **not** hook, proxy, or modify any of the monitored apps. It is 
      - *ChatGPT mode* (v26+ keeps conversations in the cloud and no longer writes rollouts): the desktop main-process log `%LOCALAPPDATA%/Codex/Logs/**/codex-desktop-*.log` records a local Work session route (`conversationId=local-chatgpt:<uuid>`) at the start of each turn and cancels it at the end → *working*; `~/.codex/sqlite/codex.db` table `local_thread_catalog` (`source_kind='chatgpt'`) bumps `source_updated_at` with the conversation title when the reply lands → *done* + summary.
    - **Grok Bot**: `%APPDATA%/Grok Bot/sand-client-persistence/*.blob` — scans the `value.entries` log of the conversation with the newest *entry timestamp*, infers completion when assistant text has been quiet for ≥10 s and CPU has dropped.
    - **Cursor**: CPU-only heuristic (sustained ≥7% → working, ≤2% for 8 s → "probably done").
+   - **Antigravity (Google)**: `~/.gemini/antigravity/conversation_summaries.db` table `conversation_summaries` — `status` is `CASCADE_RUN_STATUS_RUNNING`/`BUSY`/`CANCELING` while a turn runs and returns to `IDLE` when it finishes; the turn start is `last_user_input_time`; the final assistant reply is taken from `brain/<conversation_id>/.system_generated/logs/transcript.jsonl` (last `PLANNER_RESPONSE` without tool calls), falling back to the conversation title.
 3. **State machine** — every provider outputs `off / idle / working / done`; the first poll only establishes a baseline, and each completion is de-duplicated by event ID, so old history never triggers a false toast.
 4. **UI** — a borderless always-on-top tkinter card, a system-tray icon (pystray + Pillow), and a slide-in toast at the bottom-right of the primary work area. Per-monitor DPI aware (`PER_MONITOR_DPI_AWARE`): the panel can be dragged across monitors, rescales to the target monitor's DPI while the grabbed point stays under the cursor, and snaps inside that monitor's work area on release.
 
