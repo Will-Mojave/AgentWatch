@@ -266,7 +266,9 @@ def focus_window(pids):
         return False
     h = found[0]
     try:
-        user32.ShowWindow(h, 9)  # SW_RESTORE
+        if user32.IsIconic(h):
+            user32.ShowWindow(h, 9)  # 最小化时先 SW_RESTORE，才能可靠地最大化
+        user32.ShowWindow(h, 3)      # SW_MAXIMIZE：从面板打开一律最大化
         user32.SetForegroundWindow(h)
         return True
     except Exception:

@@ -35,7 +35,7 @@ AgentWatch does **not** hook, proxy, or modify any of the monitored apps. It is 
 1. Download `AgentWatch.exe` from [Releases](https://github.com/Will-Mojave/AgentWatch/releases/latest) and double-click it. No Python required.
 2. `—` collapses the panel into a mini pill; `✕` hides it to the system tray (monitoring continues, toasts still pop).
 3. Click a tray icon to toggle the panel; right-click it for show/hide, sound, autostart, quit.
-4. Click a row (or a toast) to bring the corresponding app window to the front.
+4. Click a row (or a toast) to bring the corresponding app window to the front and maximize it (minimized windows are restored first).
 
 ## Build from source
 

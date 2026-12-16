@@ -70,7 +70,7 @@ py agentwatch.py
 | 操作 | 效果 |
 | --- | --- |
 | 拖动面板任意空白处 | 移动悬浮条；可跨显示器拖拽，跨屏时按目标显示器 DPI 自动缩放且抓住的位置不跳，松手后夹在光标所在屏幕工作区内并写入同目录 `config.json`，下次原位出现 |
-| 左键点击某一行 | 把对应应用的窗口切到前台 |
+| 左键点击某一行 | 把对应应用的窗口切到前台并最大化（已最小化则先还原；已完成通知卡片同理） |
 | 点击标题栏 `—` | 收起为迷你胶囊；点击胶囊恢复 |
 | 点击标题栏 `✕` | 隐藏面板到右下角系统托盘（后台继续监控，完成通知照常弹） |
 | 右键面板 | 菜单：提示音、开机自动启动、收起为迷你条、隐藏到托盘、回到默认位置、退出 |
@@ -141,7 +141,7 @@ flowchart LR
 - `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` + `Process32FirstW/NextW` 枚举全部进程；
 - 对每个 PID 调 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetProcessTimes` 取内核态/用户态 CPU 时间；
 - 两次采样之间的 CPU 时间增量 ÷ 墙钟时间 = 该进程占单核的比例（`1.0` = 吃满一个核），按 exe 名小写聚合；
-- 每个应用可配置多个进程名（如 WorkBuddy 有多个 `WorkBuddy-app` 进程），pids 用于「点击行切到前台」时 `EnumWindows` 按 PID 找可见有标题的窗口并 `SetForegroundWindow`。
+- 每个应用可配置多个进程名（如 WorkBuddy 有多个 `WorkBuddy-app` 进程），pids 用于「点击行切到前台」时 `EnumWindows` 按 PID 找可见有标题的窗口，先 `IsIconic` 判断是否最小化（是则 `SW_RESTORE`），再 `ShowWindow(SW_MAXIMIZE)` 最大化并 `SetForegroundWindow` 置前。
 
 ### 2. 各应用的信号解析
 
