@@ -846,8 +846,8 @@ class CodexProvider(BaseProvider):
         if cloud and cloud.get("working"):
             cs = cloud["working"]
             since = min(since, cs) if since else cs
-            if cloud.get("note") == "收尾中" and not (roll and roll.get("working")):
-                note = "收尾中"
+            if not (roll and roll.get("working")):
+                note = cloud.get("note") or note
         if since:
             self._working(now, since)
             self.note = note

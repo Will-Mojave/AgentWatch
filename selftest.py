@@ -203,7 +203,7 @@ ta = tc + 5
 append_log(logp, [route_line(ta, "captured session route", "aaaa0001-0000-0000-0000-000000000001"),
                   route_line(ta, "prepared local Work session route", "aaaa0001-0000-0000-0000-000000000001")], ta)
 st, ev = cx1.poll(ta + 0.5, proc_cx)
-check(st["state"] == "working" and not ev, "本地 Work 会话路由创建 -> working")
+check(st["state"] == "working" and not ev and st["note"] == "处理中", "本地 Work 会话路由创建 -> working / 处理中")
 check(st["since"] is not None and abs(st["since"] - ta) <= 1.0, "执行中计时从路由创建时间起算")
 
 st, ev = cx1.poll(ta + 6, proc_cx)
