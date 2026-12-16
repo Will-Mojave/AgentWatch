@@ -43,12 +43,13 @@ WorkBuddy 中途会输出「我先看一下……」这类过程性说明，但�
 - **五应用同屏监控**：WorkBuddy、ChatGPT（Codex 桌面端）、Grok Bot、Cursor、Antigravity（Google），一行一个状态。
 - **四态展示**：`未运行` / `空闲` / `执行中 + 实时计时 + 阶段提示` / `✓ 完成 HH:MM`。
 - **完成通知卡片**：右下角滑入，显示应用名、完成时间、耗时、摘要（最多两行）；点击卡片定位应用；连续完成自动排队。
+- **点一下就能打开**：点击任意一行即打开对应应用并最大化置前——已最小化会还原；关闭到托盘（窗口被隐藏、进程仍在）会重新显示；后台彻底退出则自动启动并等窗口出现后最大化。等待在后台线程完成，不阻塞面板。
 - **托盘常驻**：`✕` 隐藏到右下角托盘；托盘单击/双击切换面板；托盘右键菜单可显示/隐藏、迷你条模式、提示音开关、开机自启、退出。
 - **迷你胶囊**：`—` 收起成小胶囊，只显示「N 个执行中 / 空闲」，点一下展开。
 - **界面细节**：无边框圆角卡片、置顶、可拖动并记忆位置（多显示器间可自由拖拽，跨屏自动按该屏 DPI 缩放）、执行中呼吸光环、按钮悬停高亮、每显示器 DPI 感知（本机主屏 225% / 副屏 125% 都清晰且尺寸自适应）。
 - **零侵入、纯本地**：不 hook 进程、不抓包、不上传任何数据；只读各应用自己的本地会话文件 + 进程 CPU 时间。
 - **单文件 EXE**：`AgentWatch.exe` 约 19 MB，内置 Python 运行时与依赖，用户机器无需安装 Python。
-- **单实例**：重复启动不会出现第二个面板；离线自检脚本 `selftest.py` 覆盖所有状态迁移（68 项断言）。
+- **单实例**：重复启动不会出现第二个面板；离线自检脚本 `selftest.py` 覆盖所有状态迁移（70 项断言）。
 
 ---
 
@@ -70,7 +71,7 @@ py agentwatch.py
 | 操作 | 效果 |
 | --- | --- |
 | 拖动面板任意空白处 | 移动悬浮条；可跨显示器拖拽，跨屏时按目标显示器 DPI 自动缩放且抓住的位置不跳，松手后夹在光标所在屏幕工作区内并写入同目录 `config.json`，下次原位出现 |
-| 左键点击某一行 | 把对应应用的窗口切到前台并最大化（已最小化则先还原；已完成通知卡片同理） |
+| 左键点击某一行 | 打开对应应用并最大化置前：已最小化则还原；关闭到托盘（隐藏窗口）也会重新显示；应用已彻底退出则自动启动并等窗口出现后最大化（已完成通知卡片同理） |
 | 点击标题栏 `—` | 收起为迷你胶囊；点击胶囊恢复 |
 | 点击标题栏 `✕` | 隐藏面板到右下角系统托盘（后台继续监控，完成通知照常弹） |
 | 右键面板 | 菜单：提示音、开机自动启动、收起为迷你条、隐藏到托盘、回到默认位置、退出 |
@@ -144,7 +145,7 @@ flowchart LR
 - `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` + `Process32FirstW/NextW` 枚举全部进程；
 - 对每个 PID 调 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetProcessTimes` 取内核态/用户态 CPU 时间；
 - 两次采样之间的 CPU 时间增量 ÷ 墙钟时间 = 该进程占单核的比例（`1.0` = 吃满一个核），按 exe 名小写聚合；
-- 每个应用可配置多个进程名（如 WorkBuddy 有多个 `WorkBuddy-app` 进程），pids 用于「点击行切到前台」时 `EnumWindows` 按 PID 找可见有标题的窗口，先 `IsIconic` 判断是否最小化（是则 `SW_RESTORE`），再 `ShowWindow(SW_MAXIMIZE)` 最大化并 `SetForegroundWindow` 置前。
+- 每个应用可配置多个进程名（如 WorkBuddy 有多个 `WorkBuddy-app` 进程），pids 用于「点击行打开应用」时 `EnumWindows` 按 PID 找主窗口；窗口恢复与未运行时的冷启动详见下一节 §5。
 
 ### 2. 各应用的信号解析
 
@@ -306,11 +307,32 @@ stateDiagram-v2
 - **渲染**：全部自绘在 tkinter `Canvas` 上（无系统控件），窗口 `overrideredirect` + `-topmost`，用 `-transparentcolor` 抠出圆角；圆角矩形由四段圆弧离散点拼成（`smooth` 多边形在 Tk 里会鼓边）。
 - **DPI / 多显示器**：启动时 `SetProcessDpiAwareness(2)`（PER_MONITOR_DPI_AWARE），尺寸按窗口所在显示器的 DPI（`GetDpiForMonitor`）缩放，字体用负数字号（像素单位）。拖拽光标跨到 DPI 不同的显示器时，按新 DPI 重绘面板（清空图元原地重画、不销毁画布，避免 Tk 丢失鼠标抓取）并保持光标在窗口内的相对位置，松手时把窗口夹进光标所在显示器的工作区（支持副屏的负坐标）。位置以物理像素保存，启动时若位置不在任何显示器上则回到主屏默认位。通知卡片固定在主屏右下角，单独按主屏 DPI 缩放。
 - **节奏**：采样循环 450 ms 一次（`_poll`）；动画循环 80 ms 一次（`_tick`，负责执行中光环的呼吸、托盘菜单队列处理）。
-- **通知卡片**：独立无边框置顶 `Toplevel`，贴合主屏工作区右下角；160 ms 三次缓动滑入 + 透明度淡入，停留 7 秒，280 ms 滑出淡出。多条完成事件进队列依次展示。点击卡片会调用 `EnumWindows` 按 PID 找到应用主窗口并置前。
+- **通知卡片**：独立无边框置顶 `Toplevel`，贴合主屏工作区右下角；160 ms 三次缓动滑入 + 透明度淡入，停留 7 秒，280 ms 滑出淡出。多条完成事件进队列依次展示。点击卡片会调用与面板行相同的打开逻辑（见下一节）。
 - **托盘**：`pystray.Icon` 跑在守护线程里，菜单回调只向线程安全 `queue.Queue` 投递动作字符串（`toggle_visible` / `collapse` / `toggle_sound` / `toggle_auto` / `quit`），由 UI 线程在 `_tick` 中消费，避免跨线程操作 Tk。图标由 Pillow 程序化绘制（深色圆角方块 + 蓝色雷达环 + 绿色完成点），与 EXE 图标同源。
 - **托盘降级**：如果 `pystray`/`Pillow` 缺失或初始化失败，面板功能不受影响，错误写入 `tray_error.log`。
 
-### 5. 关键设计取舍
+### 5. 点击行打开应用：窗口恢复与冷启动
+
+点击面板某一行（或完成通知卡片）会调用 `_focus_by_key(key)`，分两条路径：
+
+**A. 窗口还在：恢复 → 最大化 → 置前**
+
+- `EnumWindows` 枚举属于该应用所有 PID 的**顶层窗口**，不要求 `IsWindowVisible`：关闭到托盘的应用只是把主窗口 `SW_HIDE`（或 Electron 的 `win.hide()`）了，进程、窗口句柄、标题都还在；旧实现只接受可见窗口，所以关闭到托盘后点不开。实测该状态下窗口 `vis=0 icon=0 zoom=1`，矩形仍保留原位置。
+- 排除 owned 窗口（`GetWindow(hwnd, GW_OWNER) != 0`，如 Grok Bot 的 `Sand`、`Grok Bot Point and Chat` 等辅助窗）、`WS_EX_TOOLWINDOW` 工具窗、过小窗口；**最小化窗口的矩形在 `(-32000, -32000)` 且尺寸只有图标大小（典型 353×56）**，所以尺寸过滤对 `IsIconic` 的窗口跳过，否则最小化窗口会被误删；隐藏且无标题的窗口也排除。
+- 候选按 `(可见, 有标题, 是否最小化, 尺寸)` 排序：可见优先；都隐藏时「最小化」标记与大尺寸帮助选中真正的主窗口而不是隐藏辅助窗（例如 Tk 的 `TtkMonitorWindow`）。
+- 命中后依次 `ShowWindow`：隐藏或最小化时先 `SW_RESTORE`（同时负责「重新显示隐藏窗口」和「还原最小化窗口」），等 60 ms 让异步状态生效，再 `SW_MAXIMIZE`；随后 `BringWindowToTop` + `SetForegroundWindow` 置前，必要时 `AttachThreadInput` 到前台窗口线程并用 `SwitchToThisWindow` 兜底；最多重试 3 次。
+
+**B. 窗口不在（后台已彻底关闭，或只剩托盘进程没有窗口）：启动 → 等窗口 → 最大化**
+
+- 找到窗口时的恢复在 UI 线程同步完成（毫秒级、无等待）；找不到窗口时启动守护线程 `_wake_worker` 并立即返回，面板不会卡住。同一应用同时只允许一个唤醒线程，启动过程中重复点击不会重复启动。
+- 若上次采样仍有该应用的进程（托盘进程、正在启动），先轮询 `live_pids()` 等 2 秒看窗口是否出现；否则调用 `launch_app(key)`：
+  - 先试常见安装路径的 exe（`%ProgramFiles%\WorkBuddy\WorkBuddy.exe`、`%ProgramFiles%\Grok Bot\Grok Bot.exe`、`%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe` 等）；
+  - 再读注册表 `App Paths` 与卸载项的 `DisplayIcon`，按 exe 文件名找到实际安装位置（例如本机 Cursor 装在 `D:\Program Files\cursor\Cursor.exe`，静态路径找不到也能启动）；
+  - 都找不到时用 AppID 经 `explorer.exe shell:AppsFolder\<AppID>` 激活 Store 包或已注册应用（ChatGPT `OpenAI.Codex_2p2nqsd0c76g0!App`、`WorkBuddy.WorkBuddy`、`com.anysphere.sand`、`Anysphere.Cursor`、`electron.app.Antigravity`）；
+  - 启动子进程前清掉 `ELECTRON_RUN_AS_NODE` / `NODE_OPTIONS`：从 Electron 类应用终端启动 AgentWatch 时会继承这两个变量，导致新启动的 Electron 应用秒退。
+- 启动后每 0.3 秒轮询进程与窗口，窗口一出现就恢复/最大化/置前；连续看到约 2 秒后再确认一次（应对启动画面、应用加载完成后把窗口改回默认大小或抢走焦点），最长等 25 秒。
+
+### 6. 关键设计取舍
 
 | 决策 | 原因 |
 | --- | --- |
@@ -340,8 +362,9 @@ py selftest.py
 - Grok：用户消息 / 流式输出持续中 / 静默+CPU 低→完成 / `user-form`→等待输入不误报 / **陈旧 blob 刷新 mtime 不算执行中** / 按条目时间选真正活跃会话；
 - Cursor：持续高 CPU→执行中；回落 8 秒→完成且标注「可能已完成」；
 - Antigravity：基线不通知 / `status=RUNNING`→执行中且计时从 `last_user_input_time` 起 / 过程中不重复通知 / 回到 `IDLE`→完成+1 个通知+取 transcript 末条助手回复作摘要+耗时正确 / 同一轮不重复通知 / 完成态保持后回落 / 没看到 RUNNING 的快速完成轮次补报 / 无 transcript 退回标题 / 超过新鲜窗口不补弹 / 启动时进行中→执行中且完成后通知 / 进程退出→未运行。
+- 进程辅助：`live_pids()` 按 exe 名即时查到当前进程；查询不存在的进程名返回空列表。
 
-当前结果：`ALL PASS`（68 项断言）。
+当前结果：`ALL PASS`（70 项断言）。
 
 ---
 
@@ -413,6 +436,7 @@ AgentWatch/
 - **ChatGPT 云端会话依赖桌面端内部日志与本地会话目录**：这些不是公开接口，OpenAI 更新桌面端后字段/路径可能变化（已按 26.1212 适配，并提供「日志缺失时只靠会话目录刷新报完成」的降级路径）；若未来完全改动，回退为只显示空闲、不误报。
 - **Antigravity 依赖本地摘要库与 brain transcript 的内部结构**：`conversation_summaries.db` 的 `status` / `last_user_input_time` 与 `brain/.../transcript.jsonl` 都不是公开接口，Google 更新 Antigravity 后可能变化（已按 2.41.1 适配并实测）；读不到数据库时只显示运行/空闲不误报，取不到 transcript 时退回会话标题。
 - **只跟踪每个应用当前最活跃的一个会话**：同一应用同时开多个并行会话时，只反映最近活跃的那个。
+- **自动启动依赖已知安装位置 / 注册表 / AppID**：点击打开未运行的应用时，按常见安装路径、注册表 `App Paths` 与卸载项 `DisplayIcon`、应用 AppID 依次尝试。若应用装在非常规位置且没有注册表记录或 AppID（极少见），点击无法启动它（已在运行或托盘中的窗口不受影响，仍可恢复）。
 - **通知固定在主屏工作区右下角**（按主屏 DPI 缩放）；面板可拖到任意显示器并按该屏 DPI 自适应，位置以物理像素记录在 `config.json`。
 - **WorkBuddy 旧版格式**（尾部无收尾事件）退回 4 秒防抖，可能被很长的思考停顿误触发一次；新格式不受影响。
 - 只支持 Windows（依赖 Toolhelp32、GetProcessTimes、`-transparentcolor` 等 Windows 特性）。

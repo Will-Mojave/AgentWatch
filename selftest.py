@@ -473,6 +473,14 @@ check(st["state"] == "off" and not ev, "进程退出 -> 未运行")
 
 con.close()
 
+# ------------------------------------------------------------------ live_pids
+print("[Process]")
+_self_name = os.path.basename(sys.executable).lower()
+if _self_name.endswith(".exe"):
+    _self_name = _self_name[:-4]
+check(os.getpid() in P.live_pids((_self_name,)), "live_pids 按 exe 名能找到当前进程")
+check(P.live_pids(("__no_such_app_agentwatch__",)) == [], "live_pids 对不存在的进程返回空列表")
+
 # ------------------------------------------------------------------ clean
 print()
 print("ALL PASS" if ok else "SOME FAILED")

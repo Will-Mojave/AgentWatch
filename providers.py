@@ -128,6 +128,25 @@ class ProcSampler:
         return grouped
 
 
+def live_pids(names):
+    """按 exe 名（不含 .exe，忽略大小写）即时查询当前 PID 列表。
+    独立于 ProcSampler 的采样状态，供后台线程等待应用启动时轮询使用。"""
+    want = set()
+    for n in names:
+        n = str(n).lower()
+        if n.endswith(".exe"):
+            n = n[:-4]
+        want.add(n)
+    out = []
+    for pid, exe in ProcSampler()._list():
+        n = exe.lower()
+        if n.endswith(".exe"):
+            n = n[:-4]
+        if n in want:
+            out.append(pid)
+    return out
+
+
 # --------------------------------------------------------------------------
 # 工具函数
 # --------------------------------------------------------------------------

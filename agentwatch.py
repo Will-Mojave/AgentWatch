@@ -14,6 +14,7 @@ import json
 import math
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -230,6 +231,50 @@ def work_area():
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 
+GW_OWNER = 4
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+SW_SHOW = 5
+SW_RESTORE = 9
+SW_MAXIMIZE = 3
+
+try:
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wt.LPARAM]
+    user32.EnumWindows.restype = wt.BOOL
+    user32.IsWindowVisible.argtypes = [wt.HWND]
+    user32.IsWindowVisible.restype = wt.BOOL
+    user32.IsIconic.argtypes = [wt.HWND]
+    user32.IsIconic.restype = wt.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wt.DWORD
+    user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
+    user32.GetWindow.restype = wt.HWND
+    user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(_RECT)]
+    user32.GetWindowRect.restype = wt.BOOL
+    user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.GetClassNameW.argtypes = [wt.HWND, ctypes.POINTER(ctypes.c_wchar), ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetWindowTextLengthW.argtypes = [wt.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wt.HWND, ctypes.POINTER(ctypes.c_wchar), ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wt.BOOL
+    user32.SetForegroundWindow.argtypes = [wt.HWND]
+    user32.SetForegroundWindow.restype = wt.BOOL
+    user32.BringWindowToTop.argtypes = [wt.HWND]
+    user32.BringWindowToTop.restype = wt.BOOL
+    user32.SwitchToThisWindow.argtypes = [wt.HWND, wt.BOOL]
+    user32.SwitchToThisWindow.restype = None
+    user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+    user32.AttachThreadInput.restype = wt.BOOL
+    user32.GetForegroundWindow.restype = wt.HWND
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetCurrentThreadId.restype = wt.DWORD
+except Exception:
+    pass
+
 
 def pids_for(proc, names):
     pids = []
@@ -240,20 +285,50 @@ def pids_for(proc, names):
     return pids
 
 
-def focus_window(pids):
-    if not pids:
-        return False
-    want = set(pids)
-    found = []
+def _window_candidates(pids):
+    """找出属于这些 PID 的顶层主窗口候选（含最小化、隐藏到托盘的窗口）。
+    排除 owned 窗口 / 工具窗口 / 过小窗口；有标题或可见的 Chromium 顶层窗口才算候选。
+    返回按「更可能是主窗口」排序的 [(hwnd, visible, iconic, title)]。"""
+    want = set(pids or ())
+    if not want:
+        return []
+    cands = []
 
     def cb(hwnd, lparam):
         try:
-            if not user32.IsWindowVisible(hwnd):
-                return True
             pid = wt.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value in want and user32.GetWindowTextLengthW(hwnd) > 0:
-                found.append(hwnd)
+            if pid.value not in want:
+                return True
+            if user32.GetWindow(hwnd, GW_OWNER):
+                return True
+            if user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW:
+                return True
+            vis = bool(user32.IsWindowVisible(hwnd))
+            iconic = bool(user32.IsIconic(hwnd))
+            n = user32.GetWindowTextLengthW(hwnd)
+            title = ""
+            if n > 0:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(hwnd, buf, n + 1)
+                title = buf.value
+            cls_buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, cls_buf, 128)
+            cname = cls_buf.value
+            # 主窗口：有标题，或可见的 Electron/Chromium 顶层窗口（启动加载中标题为空）
+            if not title and (not vis or not cname.startswith("Chrome_WidgetWin")):
+                return True
+            r = _RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(r))
+            w, h = r.right - r.left, r.bottom - r.top
+            # 最小化时窗口矩形在 (-32000, -32000) 且尺寸只有图标那么小，不能用尺寸过滤
+            if not iconic and (w < 80 or h < 60):
+                return True
+            area = 0 if iconic else max(0, w) * max(0, h)
+            big = 1 if (not iconic and w >= 320 and h >= 200) else 0
+            # 可见 > 有标题 > 最小化状态（说明是用户可见的主窗口，不是隐藏辅助窗口）> 尺寸大
+            score = (1 if vis else 0, 1 if title else 0, 1 if iconic else 0, big, area)
+            cands.append((score, hwnd, vis, iconic, title))
         except Exception:
             pass
         return True
@@ -261,18 +336,249 @@ def focus_window(pids):
     try:
         user32.EnumWindows(WNDENUMPROC(cb), 0)
     except Exception:
-        return False
-    if not found:
-        return False
-    h = found[0]
+        return []
+    cands.sort(key=lambda x: x[0], reverse=True)
+    return [(h, vis, ic, t) for _, h, vis, ic, t in cands]
+
+
+def _bring_to_front(h):
+    """把窗口切到前台。点击面板时 AgentWatch 自己是前台进程，正常可用；
+    后台线程等待启动时再配合 AttachThreadInput / SwitchToThisWindow 兜底。"""
     try:
-        if user32.IsIconic(h):
-            user32.ShowWindow(h, 9)  # 最小化时先 SW_RESTORE，才能可靠地最大化
-        user32.ShowWindow(h, 3)      # SW_MAXIMIZE：从面板打开一律最大化
-        user32.SetForegroundWindow(h)
-        return True
+        if user32.GetForegroundWindow() == h:
+            return True
+        cur = kernel32.GetCurrentThreadId()
+        fg = user32.GetForegroundWindow()
+        tids = []
+        if fg:
+            t = user32.GetWindowThreadProcessId(fg, None)
+            if t and t != cur:
+                tids.append(t)
+        t = user32.GetWindowThreadProcessId(h, None)
+        if t and t != cur and t not in tids:
+            tids.append(t)
+        attached = []
+        for tid in tids:
+            try:
+                if user32.AttachThreadInput(cur, tid, True):
+                    attached.append(tid)
+            except Exception:
+                pass
+        try:
+            user32.BringWindowToTop(h)
+            user32.SetForegroundWindow(h)
+            if user32.GetForegroundWindow() != h:
+                user32.SwitchToThisWindow(h, True)
+        finally:
+            for tid in attached:
+                try:
+                    user32.AttachThreadInput(cur, tid, False)
+                except Exception:
+                    pass
     except Exception:
+        pass
+    return user32.GetForegroundWindow() == h
+
+
+def focus_window(pids):
+    """把属于 pids 的应用主窗口打开并最大化置前。
+    覆盖三种状态：正常显示/最大化、最小化（IsIconic）、关闭到托盘被隐藏
+    （IsWindowVisible=False 但进程与窗口句柄仍在，先 SW_RESTORE 显示再最大化）。"""
+    for h, vis, iconic, title in _window_candidates(pids):
+        try:
+            for _ in range(3):
+                if not user32.IsWindowVisible(h) or user32.IsIconic(h):
+                    # SW_RESTORE 同时负责「重新显示隐藏窗口」和「还原最小化窗口」
+                    user32.ShowWindow(h, SW_RESTORE)
+                    time.sleep(0.06)   # 状态切换是异步的，等窗口真正还原
+                user32.ShowWindow(h, SW_MAXIMIZE)   # 从面板打开一律最大化
+                if user32.IsWindowVisible(h) and not user32.IsIconic(h):
+                    _bring_to_front(h)
+                    return True
+                time.sleep(0.08)
+            _bring_to_front(h)
+        except Exception:
+            continue
+    return False
+
+
+# 点击面板时，如果应用未运行（或没有可用窗口），用下面的配置启动/唤醒它。
+# 先尝试常见安装路径的 exe；都不存在时用 Store/UWP 风格的 AppID 通过 shell 激活。
+LAUNCH_TARGETS = {
+    "workbuddy": {
+        "exe": [r"%ProgramFiles%\WorkBuddy\WorkBuddy.exe",
+                r"%LOCALAPPDATA%\Programs\WorkBuddy\WorkBuddy.exe"],
+        "appid": ["WorkBuddy.WorkBuddy"],
+    },
+    "chatgpt": {
+        "exe": [r"%LOCALAPPDATA%\Programs\ChatGPT\ChatGPT.exe"],
+        "appid": ["OpenAI.Codex_2p2nqsd0c76g0!App"],
+    },
+    "grok": {
+        "exe": [r"%ProgramFiles%\Grok Bot\Grok Bot.exe",
+                r"%LOCALAPPDATA%\Programs\Grok Bot\Grok Bot.exe"],
+        "appid": ["com.anysphere.sand"],
+    },
+    "cursor": {
+        "exe": [r"%LOCALAPPDATA%\Programs\cursor\Cursor.exe",
+                r"%LOCALAPPDATA%\Programs\Cursor\Cursor.exe",
+                r"%ProgramFiles%\Cursor\Cursor.exe"],
+        "appid": ["Anysphere.Cursor"],
+    },
+    "antigravity": {
+        "exe": [r"%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe",
+                r"%ProgramFiles%\Antigravity\Antigravity.exe"],
+        "appid": ["electron.app.Antigravity"],
+    },
+}
+
+
+def _launch_env():
+    """启动 Electron 类应用前清理可能继承的环境变量：从 WorkBuddy 等基于 Electron 的
+    终端启动 AgentWatch 时会带上 ELECTRON_RUN_AS_NODE，导致新启动的应用秒退。"""
+    env = dict(os.environ)
+    for k in ("ELECTRON_RUN_AS_NODE", "NODE_OPTIONS"):
+        env.pop(k, None)
+    return env
+
+
+def _registry_exes(exe_names):
+    """从注册表（App Paths、卸载项的 DisplayIcon）找出已安装 exe 的完整路径，
+    覆盖安装在非默认目录（例如其他盘符/自定义目录）的应用。"""
+    want = {n.lower() for n in exe_names}
+    found = []
+
+    def add(path):
+        try:
+            path = os.path.expandvars(str(path or "").strip().strip('"'))
+            if "," in path:                       # DisplayIcon 形如 "C:\...\App.exe,0"
+                path = path.rsplit(",", 1)[0].strip().strip('"')
+            if path and os.path.basename(path).lower() in want and os.path.isfile(path) and path not in found:
+                found.append(path)
+        except Exception:
+            pass
+
+    try:
+        import winreg
+    except Exception:
+        return found
+    ap = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
+    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for n in exe_names:
+            for view in (0, getattr(winreg, "KEY_WOW64_32KEY", 0)):
+                try:
+                    with winreg.OpenKey(root, ap + "\\" + n, 0, winreg.KEY_READ | view) as k:
+                        add(winreg.QueryValueEx(k, "")[0])
+                except Exception:
+                    pass
+    for root, prefix in ((winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\"),
+                         (winreg.HKEY_CURRENT_USER, "Software\\"),
+                         (winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\")):
+        sub = prefix + r"Microsoft\Windows\CurrentVersion\Uninstall"
+        try:
+            with winreg.OpenKey(root, sub) as k:
+                i = 0
+                while True:
+                    try:
+                        name = winreg.EnumKey(k, i)
+                    except OSError:
+                        break
+                    i += 1
+                    try:
+                        with winreg.OpenKey(root, sub + "\\" + name) as sk:
+                            try:
+                                add(winreg.QueryValueEx(sk, "DisplayIcon")[0])
+                            except OSError:
+                                pass
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    return found
+
+
+def launch_app(key):
+    """启动（或通过单实例机制激活）被监控应用；成功发出启动请求返回 True。"""
+    spec = LAUNCH_TARGETS.get(key)
+    if not spec:
         return False
+    raws = spec.get("exe", ())
+    exes = []
+    for raw in raws:
+        p = os.path.expandvars(raw)
+        if os.path.isfile(p) and p not in exes:
+            exes.append(p)
+    for p in _registry_exes([os.path.basename(os.path.expandvars(raw)) for raw in raws]):
+        if p not in exes:
+            exes.append(p)
+    for exe in exes:
+        try:
+            subprocess.Popen([exe], cwd=os.path.dirname(exe), env=_launch_env(), close_fds=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except Exception:
+            pass
+    for appid in spec.get("appid", ()):
+        try:
+            subprocess.Popen(["explorer.exe", "shell:AppsFolder\\" + appid], close_fds=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def _wake_worker(key, proc_names, had_pids):
+    """后台等待并打开应用（不阻塞面板）：
+    1) 进程还在但没有可用窗口：先等一会儿窗口出现（可能正在启动/重建窗口）；
+    2) 仍未出现或进程不在：启动/激活应用；
+    3) 轮询窗口出现后恢复/最大化/置前，稳定约 2 秒后再确认一次（应对启动画面与首启动抢焦点）。"""
+    if had_pids:
+        for _ in range(8):
+            if focus_window(P.live_pids(proc_names)):
+                return
+            time.sleep(0.25)
+    launch_app(key)
+    seen_at = None
+    deadline = time.time() + 25.0
+    while time.time() < deadline:
+        time.sleep(0.3)
+        pids = P.live_pids(proc_names)
+        if not pids:
+            continue
+        if focus_window(pids):
+            now = time.time()
+            if seen_at is None:
+                seen_at = now
+            elif now - seen_at >= 2.0:
+                time.sleep(0.5)
+                focus_window(P.live_pids(proc_names) or pids)
+                return
+        else:
+            seen_at = None
+
+
+_wake_lock = threading.Lock()
+_waking = set()
+
+
+def start_wake(key, proc_names, had_pids):
+    """同一应用同时只跑一个唤醒线程；应用启动过程中重复点击不会重复启动。"""
+    with _wake_lock:
+        if key in _waking:
+            return
+        _waking.add(key)
+
+    def run():
+        try:
+            _wake_worker(key, proc_names, had_pids)
+        except Exception:
+            pass
+        finally:
+            with _wake_lock:
+                _waking.discard(key)
+
+    threading.Thread(target=run, daemon=True, name="AgentWatchWake-%s" % key).start()
 
 
 # --------------------------------------------------------------------------
@@ -888,7 +1194,11 @@ class AgentWatchApp:
         for prov in self.providers:
             if prov.key == key:
                 pids = pids_for(self.proc, prov.proc_names)
-                focus_window(pids)
+                if focus_window(pids):
+                    return
+                # 没找到可用窗口（进程不在 / 已彻底关闭 / 只剩托盘进程）：
+                # 后台启动或唤醒，窗口出现后最大化置前，不阻塞面板交互
+                start_wake(key, tuple(prov.proc_names), bool(pids))
                 return
 
     def _on_menu(self, e):
@@ -1089,7 +1399,7 @@ class AgentWatchApp:
                 s_txt = "未运行"
                 s_col = C_OFF_TXT
                 n_col = C_NAME_DIM
-                d_txt = "启动后自动出现"
+                d_txt = "点击启动"
                 dot_col = C_OFF_DOT
 
             p.itemconfigure(row["name"], text=label, fill=n_col)
