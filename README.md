@@ -1,6 +1,6 @@
 # AgentWatch
 
-> 桌面 AI 智能体悬浮监控条 —— 一块常驻桌面角落的轻量面板，实时显示 **WorkBuddy / ChatGPT（Codex 桌面端）/ Grok Bot / Cursor / Antigravity** 是在干活、空闲还是没开；任何智能体任务一完成，屏幕右下角立刻弹出一张带**摘要 + 耗时**的通知卡片。
+> 桌面 AI 智能体悬浮监控条 —— 一块常驻桌面角落的轻量面板，实时显示 **WorkBuddy / ChatGPT（Codex 桌面端）/ Grok Bot / Antigravity / Cursor** 是在干活、空闲还是没开；任何智能体任务一完成，屏幕右下角立刻弹出一张带**摘要 + 耗时**的通知卡片。
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4)](#兼容性)
 [![Python](https://img.shields.io/badge/Python-3.10%2B%20(tkinter)-3776AB)](https://www.python.org/)
@@ -40,7 +40,7 @@ WorkBuddy 中途会输出「我先看一下……」这类过程性说明，但�
 
 ## 二、功能特性
 
-- **五应用同屏监控**：WorkBuddy、ChatGPT（Codex 桌面端）、Grok Bot、Cursor、Antigravity（Google），一行一个状态。
+- **五应用同屏监控**：WorkBuddy、ChatGPT（Codex 桌面端）、Grok Bot、Antigravity（Google）、Cursor，一行一个状态（面板从上到下同此顺序，Cursor 在最下面）。
 - **四态展示**：`未运行` / `空闲` / `执行中 + 实时计时 + 阶段提示` / `✓ 完成 HH:MM`。
 - **完成通知卡片**：右下角滑入，显示应用名、完成时间、耗时、摘要（最多两行）；点击卡片定位应用；连续完成自动排队。
 - **点一下就能打开**：点击任意一行即打开对应应用并最大化置前——已最小化会还原；关闭到托盘（窗口被隐藏、进程仍在）会重新显示；后台彻底退出则自动启动并等窗口出现后最大化。等待在后台线程完成，不阻塞面板。
@@ -49,7 +49,7 @@ WorkBuddy 中途会输出「我先看一下……」这类过程性说明，但�
 - **界面细节**：无边框圆角卡片、置顶、可拖动并记忆位置（多显示器间可自由拖拽，跨屏自动按该屏 DPI 缩放）、执行中呼吸光环、按钮悬停高亮、每显示器 DPI 感知（本机主屏 225% / 副屏 125% 都清晰且尺寸自适应）。
 - **零侵入、纯本地**：不 hook 进程、不抓包、不上传任何数据；只读各应用自己的本地会话文件 + 进程 CPU 时间。
 - **单文件 EXE**：`AgentWatch.exe` 约 19 MB，内置 Python 运行时与依赖，用户机器无需安装 Python。
-- **单实例**：重复启动不会出现第二个面板；离线自检脚本 `selftest.py` 覆盖所有状态迁移（85 项断言）。
+- **单实例**：重复启动不会出现第二个面板；离线自检脚本 `selftest.py` 覆盖所有状态迁移（86 项断言）。
 
 ---
 
@@ -377,7 +377,7 @@ py selftest.py
 - 进程辅助：`live_pids()` 按 exe 名即时查到当前进程；查询不存在的进程名返回空列表。
 - 窗口唤醒：ChatGPT 等 Electron 应用关闭到托盘后走应用激活唤醒（避免页面假死）；WorkBuddy 保持 Win32 显示路径；隐藏（`withdraw`）的主窗口识别为「关闭到托盘」、可见窗口不算。
 
-当前结果：`ALL PASS`（85 项断言）。
+当前结果：`ALL PASS`（86 项断言）。
 
 ---
 

@@ -10,10 +10,11 @@ AgentWatch 数据采集层。
                  conversationId 可能是 local-chatgpt:<uuid>、client-new-thread:<uuid> 或裸 UUID），
                  以及 ~/.codex/sqlite/codex.db 的 local_thread_catalog（完成时刷新标题与时间）
   - Grok Bot   : 解析 ~/AppData/Roaming/Grok Bot/sand-client-persistence/*.blob 的 entries
-  - Cursor     : 无本地可读的会话状态，用进程 CPU 活动推断（忙 -> 空闲 = 可能完成）
   - Antigravity: 读 ~/.gemini/antigravity/conversation_summaries.db 的 conversation_summaries
                  （status=RUNNING/BUSY/CANCELING -> 执行中；回到 IDLE 即完成，取 brain 下的
                  transcript.jsonl 最后一条助手回复作为摘要，标题兜底）
+  - Cursor     : 无本地可读的会话状态，用进程 CPU 活动推断（忙 -> 空闲 = 可能完成）
+  （build_providers() 的返回顺序即面板从上到下的行顺序）
 
 每个 Provider.poll(now, proc) 返回 (status_dict, events)。
 events 是本次轮询新产生的完成事件列表：{key, app, summary, duration, at}
@@ -1378,5 +1379,5 @@ class AntigravityProvider(BaseProvider):
 
 
 def build_providers():
-    return [WorkBuddyProvider(), CodexProvider(), GrokProvider(), CursorProvider(),
-            AntigravityProvider()]
+    return [WorkBuddyProvider(), CodexProvider(), GrokProvider(),
+            AntigravityProvider(), CursorProvider()]

@@ -538,6 +538,8 @@ if _self_name.endswith(".exe"):
     _self_name = _self_name[:-4]
 check(os.getpid() in P.live_pids((_self_name,)), "live_pids 按 exe 名能找到当前进程")
 check(P.live_pids(("__no_such_app_agentwatch__",)) == [], "live_pids 对不存在的进程返回空列表")
+check([p.key for p in P.build_providers()] == ["workbuddy", "chatgpt", "grok", "antigravity", "cursor"],
+      "面板行顺序：WorkBuddy / ChatGPT / Grok Bot / Antigravity / Cursor（Cursor 在最下面）")
 
 print("[Focus]")
 import agentwatch as AW  # noqa: E402

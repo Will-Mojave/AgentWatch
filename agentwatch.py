@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 AgentWatch — 桌面悬浮监控条
-实时显示 WorkBuddy / ChatGPT / Grok Bot / Cursor / Antigravity 的工作状态，
+实时显示 WorkBuddy / ChatGPT / Grok Bot / Antigravity / Cursor 的工作状态，
 智能体任务完成时在屏幕右下角弹出完成通知卡片。
 
 运行：py agentwatch.py        （无控制台：pyw agentwatch.py）

@@ -1,7 +1,7 @@
 # AgentWatch
 
 > A lightweight floating monitor for desktop AI agents on Windows.
-> It watches **WorkBuddy**, **ChatGPT (Codex desktop)**, **Grok Bot**, **Cursor** and **Antigravity** in real time,
+> It watches **WorkBuddy**, **ChatGPT (Codex desktop)**, **Grok Bot**, **Antigravity** and **Cursor** in real time (rows follow this order top to bottom, with Cursor at the bottom),
 > shows whether each one is running / idle / working, and pops up a completion toast
 > (with a one-line summary and elapsed time) the moment an agent task finishes.
 
