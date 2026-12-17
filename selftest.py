@@ -225,11 +225,14 @@ check(st["state"] == "done" and not ev, "同一完成事件不重复通知")
 st, ev = cx1.poll(tb + 25, proc_cx)
 check(st["state"] == "idle" and not ev, "完成后展示 20s 再回落 idle")
 
-# 第 2 轮：路由先取消、目录未同步 -> 宽限期后兜底完成
+# 第 2 轮：只 captured（切换会话的绑定）不算执行中；prepared 才开始；取消后走宽限期兜底
 tb2 = tb + 40
 append_log(logp, [route_line(tb2, "captured session route", "bbbb0002-0000-0000-0000-000000000002")], tb2)
 st, ev = cx1.poll(tb2 + 0.3, proc_cx)
-check(st["state"] == "working" and not ev, "第二轮路由创建 -> working")
+check(st["state"] == "idle" and not ev, "仅 captured 路由绑定不算执行中")
+append_log(logp, [route_line(tb2 + 0.5, "prepared local Work session route", "bbbb0002-0000-0000-0000-000000000002")], tb2 + 0.5)
+st, ev = cx1.poll(tb2 + 0.8, proc_cx)
+check(st["state"] == "working" and not ev, "prepared local Work 路由 -> working")
 tc2 = tb2 + 5
 append_log(logp, [route_line(tc2, "canceled local Work session route", "bbbb0002-0000-0000-0000-000000000002")], tc2)
 st, ev = cx1.poll(tc2 + 0.3, proc_cx)
@@ -258,7 +261,7 @@ check(st["state"] == "done" and len(ev) == 1 and "优化界面方法 v2" in ev[0
 # 启动时正在执行：从日志尾部重建进行中的会话
 cx2 = P.CodexProvider()
 tb4 = tb3 + 40
-append_log(logp, [route_line(tb4, "captured session route", "cccc0003-0000-0000-0000-000000000003")], tb4)
+append_log(logp, [route_line(tb4, "prepared local Work session route", "cccc0003-0000-0000-0000-000000000003")], tb4)
 st, ev = cx2.poll(tb4 + 2, proc_cx)
 check(st["state"] == "working" and not ev, "启动时正在执行 -> 回读日志尾部识别为 working")
 check(st["since"] is not None and abs(st["since"] - tb4) <= 1.0, "进行中计时沿用路由创建时间")
@@ -270,6 +273,56 @@ check(st["state"] == "done" and len(ev) == 1 and "启动时正在跑的任务" i
 
 st, ev = cx2.poll(tb4 + 20, {})
 check(st["state"] == "off", "ChatGPT 进程退出 -> off")
+
+# 第 4 轮：新版桌面端日志 —— conversationId 不再带 local-chatgpt: 前缀
+print("[ChatGPT 桌面端：新版路由 ID 格式]")
+cx3 = P.CodexProvider()
+tn = tb4 + 60
+logp3 = log_path_for(tn)
+w(logp3, "%s info [other] unrelated startup line\n" % iso(tn))
+touch_time(logp3, tn)
+st, ev = cx3.poll(tn + 1, proc_cx)
+check(st["state"] == "idle" and not ev, "新版日志基线：idle 且不通知")
+
+
+def raw_route(ts, action, cid):
+    return ("%s info [browser-session-registry] IAB_LIFECYCLE %s conversationId=%s "
+            "ownerWebContentsId=1 windowId=1" % (iso(ts), action, cid))
+
+
+TUID = "6b225d76-8098-83ee-b65d-bcbc0a745b9f"
+t1n = tn + 5
+append_log(logp3, [raw_route(t1n, "captured session route", TUID),
+                   raw_route(t1n, "prepared local Work session route", TUID)], t1n)
+st, ev = cx3.poll(t1n + 0.5, proc_cx)
+check(st["state"] == "working" and st["note"] == "处理中", "裸 UUID 路由（新版日志）prepared -> working")
+st, ev = cx3.poll(t1n + 4, proc_cx)
+check(st["state"] == "working" and not ev, "裸 UUID 执行期间持续 working")
+t2n = t1n + 8
+set_cat("t-new", "优化界面方法", t2n)
+append_log(logp3, [raw_route(t2n, "canceled local Work session route", TUID)], t2n)
+st, ev = cx3.poll(t2n + 0.3, proc_cx)
+check(st["state"] == "done" and len(ev) == 1 and "优化界面方法" in ev[0]["summary"],
+      "裸 UUID 路由 canceled -> done + 通知")
+st, ev = cx3.poll(t2n + 25, proc_cx)
+check(st["state"] == "idle" and not ev, "新版日志完成后回落 idle")
+
+# 新建会话的临时 ID：client-new-thread:<uuid>
+t3n = t2n + 40
+NEWID = "client-new-thread:409a37ec-80f1-49af-ab62-274727605d8c"
+append_log(logp3, [raw_route(t3n, "captured session route", NEWID)], t3n)
+st, ev = cx3.poll(t3n + 0.4, proc_cx)
+check(st["state"] == "idle" and not ev, "client-new-thread 仅 captured 不算执行中")
+t3b = t3n + 2
+append_log(logp3, [raw_route(t3b, "prepared local Work session route", NEWID)], t3b)
+st, ev = cx3.poll(t3b + 0.4, proc_cx)
+check(st["state"] == "working" and not ev, "client-new-thread prepared -> working")
+t4n = t3b + 6
+set_cat("t-new", "新建会话里的任务", t4n)
+append_log(logp3, [raw_route(t4n, "canceled local Work session route", NEWID)], t4n)
+st, ev = cx3.poll(t4n + 0.3, proc_cx)
+check(st["state"] == "done" and len(ev) == 1 and "新建会话里的任务" in ev[0]["summary"],
+      "client-new-thread canceled -> done + 通知")
 
 # ------------------------------------------------------------------ Grok
 print("[Grok Bot]")

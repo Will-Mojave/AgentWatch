@@ -5,7 +5,9 @@ AgentWatch 数据采集层。
 为每个被监控的应用提供一个 Provider：
   - WorkBuddy  : 解析 ~/.workbuddy/projects/**/*.jsonl 会话事件流
   - ChatGPT    : 本地 Codex 会话读 ~/.codex/sessions/**/rollout-*.jsonl 的 task_started / task_complete；
-                 桌面端 ChatGPT 模式（新版不再写 rollout）读桌面日志里本地 Work 会话路由的起止，
+                 桌面端 ChatGPT 模式（新版不再写 rollout）读桌面日志里本地 Work 会话路由的起止
+                 （IAB_LIFECYCLE prepared local Work session route -> 执行中，canceled -> 结束；
+                 conversationId 可能是 local-chatgpt:<uuid>、client-new-thread:<uuid> 或裸 UUID），
                  以及 ~/.codex/sqlite/codex.db 的 local_thread_catalog（完成时刷新标题与时间）
   - Grok Bot   : 解析 ~/AppData/Roaming/Grok Bot/sand-client-persistence/*.blob 的 entries
   - Cursor     : 无本地可读的会话状态，用进程 CPU 活动推断（忙 -> 空闲 = 可能完成）
@@ -486,11 +488,13 @@ class CodexProvider(BaseProvider):
     LOG_RESCAN = 2.0         # 重新发现日志文件的间隔
     LOG_TAIL = 512 * 1024    # 首次发现日志时回读的尾部字节数
 
+    # 桌面端日志里的会话路由 ID 有几种形态：
+    #   local-chatgpt:<uuid>（旧版本地会话）/ client-new-thread:<uuid>（新建会话临时 ID）/ <uuid>（云端会话裸 UUID）
     _ROUTE_RE = re.compile(
         r"(captured session route|prepared local Work session route|canceled local Work session route)"
-        r"\s+conversationId=local-chatgpt:([0-9a-fA-F\-]+)")
+        r"\s+conversationId=(\S+)")
     _TPP_RE = re.compile(
-        r"chatgpt_conversation_refetch_completed\b.*?conversationId=([0-9a-fA-F\-]+).*?statusAfter=(\S+)")
+        r"chatgpt_conversation_refetch_completed\b.*?conversationId=(\S+).*?statusAfter=(\S+)")
 
     def __init__(self):
         super().__init__()
@@ -614,19 +618,21 @@ class CodexProvider(BaseProvider):
             self._need_cat = True
 
     def _apply_log_line(self, line, now, init):
-        if "local-chatgpt:" not in line and "chatgpt_conversation_refetch_completed" not in line:
+        if "session route" not in line and "chatgpt_conversation_refetch_completed" not in line:
             return
         m = self._ROUTE_RE.search(line)
         if m:
             what, rid = m.group(1), m.group(2)
             if what.startswith("canceled"):
                 self._route_end(rid, now, init)
-            else:
+            elif what.startswith("prepared"):
+                # 只有 prepared 才代表本地 Work 步骤开始执行；
+                # captured 只是把会话绑定到窗口路由（切换会话/新建会话时也会出现），不能当成执行中
                 ts = self._line_ts(line, now)
                 self._routes[rid] = min(ts, self._routes.get(rid, ts))
                 self._route_last[rid] = max(ts, self._route_last.get(rid, ts))
             return
-        if "chatgpt_conversation_refetch_completed" in line and "statusAfter=" in line:
+        if "statusAfter=" in line:
             m2 = self._TPP_RE.search(line)
             if not m2:
                 return

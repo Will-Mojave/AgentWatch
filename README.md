@@ -49,7 +49,7 @@ WorkBuddy 中途会输出「我先看一下……」这类过程性说明，但�
 - **界面细节**：无边框圆角卡片、置顶、可拖动并记忆位置（多显示器间可自由拖拽，跨屏自动按该屏 DPI 缩放）、执行中呼吸光环、按钮悬停高亮、每显示器 DPI 感知（本机主屏 225% / 副屏 125% 都清晰且尺寸自适应）。
 - **零侵入、纯本地**：不 hook 进程、不抓包、不上传任何数据；只读各应用自己的本地会话文件 + 进程 CPU 时间。
 - **单文件 EXE**：`AgentWatch.exe` 约 19 MB，内置 Python 运行时与依赖，用户机器无需安装 Python。
-- **单实例**：重复启动不会出现第二个面板；离线自检脚本 `selftest.py` 覆盖所有状态迁移（76 项断言）。
+- **单实例**：重复启动不会出现第二个面板；离线自检脚本 `selftest.py` 覆盖所有状态迁移（85 项断言）。
 
 ---
 
@@ -205,9 +205,11 @@ WorkBuddy 的每个会话是一个 JSONL 事件流，事件类型包括：`messa
 
 新版桌面端里，ChatGPT 模式的对话内容存在云端、本地不落 JSONL，但会留下两处可靠痕迹：
 
-1. **执行中**：桌面端主进程日志 `%LOCALAPPDATA%\Codex\Logs\YYYY\MM\DD\codex-desktop-*-<pid>-*.log` 里，每一轮对话都会成对出现本地 Work 会话路由的起止：
-   - `IAB_LIFECYCLE captured session route conversationId=local-chatgpt:<uuid>` / `prepared local Work session route ...` → 本轮开始，进入「执行中」，计时从此行时间戳起；
-   - `IAB_LIFECYCLE canceled local Work session route conversationId=local-chatgpt:<uuid>` → 本轮结束。
+1. **执行中**：桌面端主进程日志 `%LOCALAPPDATA%\Codex\Logs\YYYY\MM\DD\codex-desktop-*-<pid>-*.log` 里，每一轮对话执行时都会出现本地 Work 会话路由的起止：
+   - `IAB_LIFECYCLE prepared local Work session route conversationId=<id>` → 本轮开始，进入「执行中」，计时从此行时间戳起；
+   - `IAB_LIFECYCLE canceled local Work session route conversationId=<id>` → 本轮结束。
+   - `<id>` 有三种形态：`local-chatgpt:<uuid>`（旧版本地会话）、`<uuid>`（云端会话的裸 UUID，26.1212 新版日志）、`client-new-thread:<uuid>`（新建会话的临时 ID）。解析时不限定前缀，按整串 ID 匹配起止。
+   - `captured session route` **不算**开始执行：它只是把会话绑定到窗口路由，切换会话、点新建会话时也会出现，而且不一定有成对的 `canceled`；只有 `prepared local Work session route` 才代表实际开始跑。
    - 图片生成等长任务轮询时还会周期性写 `chatgpt_conversation_refetch_completed ... statusAfter=active-tpp-turn`，同样作为「执行中」的佐证。
    - Provider 每次只增量读取日志新追加的字节；首次发现某个日志文件时回读尾部 512 KB 重建当前仍在执行中的会话，所以即使在任务进行中才启动 AgentWatch，也能立刻显示「执行中」并在结束时正常通知。
 2. **完成与摘要**：会话目录库 `~/.codex/sqlite/codex.db` 的 `local_thread_catalog` 表（`source_kind='chatgpt'`）在每轮回复落库时刷新 `source_updated_at`，并带有会话标题 `display_title`。Provider 每秒只读查询一次，发现某会话的 `source_updated_at` 变大且足够新鲜（≤30 秒）就判定完成，摘要取该会话标题（清洗 Markdown 后）。
@@ -368,14 +370,14 @@ py selftest.py
 
 - WorkBuddy：基线不通知 / 用户消息→执行中 / 中途说明沉默 14 秒不误报 / 工具调用 / 最终回答+收尾事件→完成且只通知一次 / 耗时从本轮 user 消息起算 / 旧格式会话防抖兜底 / 进程退出→未运行；
 - Codex：`task_started`→执行中；`task_complete`→完成+摘要+耗时；
-- ChatGPT 桌面端（云端会话）：基线不通知 / 本地 Work 会话路由创建→执行中（计时从路由时间起）/ 目录已刷新但路由未结束→收尾中不抢跑 / 路由取消→完成+清洗后的会话标题+耗时 / 不重复通知 / 完成态保持后回落 / 路由先取消目录未同步→宽限兜底完成 / `statusAfter=active-tpp-turn` 日志驱动执行中 / 启动时正在执行→回读日志尾部识别 / 进程退出→未运行；
+- ChatGPT 桌面端（云端会话）：基线不通知 / 本地 Work 会话路由创建→执行中（计时从路由时间起）/ 仅 `captured` 绑定不算执行中 / 目录已刷新但路由未结束→收尾中不抢跑 / 路由取消→完成+清洗后的会话标题+耗时 / 不重复通知 / 完成态保持后回落 / 路由先取消目录未同步→宽限兜底完成 / `statusAfter=active-tpp-turn` 日志驱动执行中 / 启动时正在执行→回读日志尾部识别 / 新版日志的裸 UUID 与 `client-new-thread:` 路由 ID→执行中→完成 / 进程退出→未运行；
 - Grok：用户消息 / 流式输出持续中 / 静默+CPU 低→完成 / `user-form`→等待输入不误报 / **陈旧 blob 刷新 mtime 不算执行中** / 按条目时间选真正活跃会话；
 - Cursor：持续高 CPU→执行中；回落 8 秒→完成且标注「可能已完成」；
 - Antigravity：基线不通知 / `status=RUNNING`→执行中且计时从 `last_user_input_time` 起 / 过程中不重复通知 / 回到 `IDLE`→完成+1 个通知+取 transcript 末条助手回复作摘要+耗时正确 / 同一轮不重复通知 / 完成态保持后回落 / 没看到 RUNNING 的快速完成轮次补报 / 无 transcript 退回标题 / 超过新鲜窗口不补弹 / 启动时进行中→执行中且完成后通知 / 进程退出→未运行。
 - 进程辅助：`live_pids()` 按 exe 名即时查到当前进程；查询不存在的进程名返回空列表。
 - 窗口唤醒：ChatGPT 等 Electron 应用关闭到托盘后走应用激活唤醒（避免页面假死）；WorkBuddy 保持 Win32 显示路径；隐藏（`withdraw`）的主窗口识别为「关闭到托盘」、可见窗口不算。
 
-当前结果：`ALL PASS`（76 项断言）。
+当前结果：`ALL PASS`（85 项断言）。
 
 ---
 
