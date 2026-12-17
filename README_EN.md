@@ -34,7 +34,7 @@ AgentWatch does **not** hook, proxy, or modify any of the monitored apps. It is 
 ## Usage
 
 1. Download `AgentWatch.exe` from [Releases](https://github.com/Will-Mojave/AgentWatch/releases/latest) and double-click it. No Python required.
-2. `—` collapses the panel into a mini pill; `✕` hides it to the system tray (monitoring continues, toasts still pop).
+2. Clicking anywhere on the title bar (title, status, `—`) collapses the panel into a mini pill; `✕` hides it to the system tray (monitoring continues, toasts still pop).
 3. Click a tray icon to toggle the panel; right-click it for show/hide, sound, autostart, quit.
 4. Click a row (or a toast) to open the corresponding app maximized in the foreground:
    - minimized → restored; hidden-to-tray → the Electron app is re-activated (its single-instance callback shows the existing window itself; an external `ShowWindow` leaves Chromium pages visually fine but frozen), then maximized;

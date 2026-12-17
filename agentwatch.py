@@ -1224,13 +1224,13 @@ class AgentWatchApp:
         if self.collapsed:
             self._toggle_collapse()
             return
-        # 命中标题栏按钮？
+        # 标题栏：除最右侧 ✕ 隐藏到托盘外，点击标题区域任意位置都收起为迷你条
         W = self.S(PANEL_W)
-        if e.y <= self.S(HEADER_H) and e.x >= W - self.S(58):
+        if e.y <= self.S(HEADER_H):
             if e.x >= W - self.S(30):
                 self._hide_to_tray()       # ✕ -> 缩到右下角托盘
             else:
-                self._toggle_collapse()    # — -> 迷你胶囊
+                self._toggle_collapse()    # 标题/状态/— 任意位置 -> 迷你胶囊
             return
         # 命中某一行 -> 聚焦该应用
         idx = int((e.y - self.S(HEADER_H)) // self.S(ROW_H))
@@ -1243,7 +1243,7 @@ class AgentWatchApp:
         W = self.S(PANEL_W)
         in_hdr = e.y <= self.S(HEADER_H)
         over_close = in_hdr and e.x >= W - self.S(30)
-        over_col = in_hdr and W - self.S(58) <= e.x < W - self.S(30)
+        over_col = in_hdr and not over_close
         self.panel.itemconfigure(self.close_txt, fill="#FF8080" if over_close else "#6F7C93")
         self.panel.itemconfigure(self.collapse_txt, fill="#D5DEEC" if over_col else "#6F7C93")
         self.root.config(cursor="hand2" if (over_close or over_col) else "")
