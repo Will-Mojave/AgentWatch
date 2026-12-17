@@ -49,7 +49,7 @@ WorkBuddy 中途会输出「我先看一下……」这类过程性说明，但�
 - **界面细节**：无边框圆角卡片、置顶、可拖动并记忆位置（多显示器间可自由拖拽，跨屏自动按该屏 DPI 缩放）、执行中呼吸光环、按钮悬停高亮、每显示器 DPI 感知（本机主屏 225% / 副屏 125% 都清晰且尺寸自适应）。
 - **零侵入、纯本地**：不 hook 进程、不抓包、不上传任何数据；只读各应用自己的本地会话文件 + 进程 CPU 时间。
 - **单文件 EXE**：`AgentWatch.exe` 约 19 MB，内置 Python 运行时与依赖，用户机器无需安装 Python。
-- **单实例**：重复启动不会出现第二个面板；离线自检脚本 `selftest.py` 覆盖所有状态迁移（70 项断言）。
+- **单实例**：重复启动不会出现第二个面板；离线自检脚本 `selftest.py` 覆盖所有状态迁移（76 项断言）。
 
 ---
 
@@ -313,18 +313,28 @@ stateDiagram-v2
 
 ### 5. 点击行打开应用：窗口恢复与冷启动
 
-点击面板某一行（或完成通知卡片）会调用 `_focus_by_key(key)`，分两条路径：
+点击面板某一行（或完成通知卡片）会调用 `_focus_by_key(key)`，按窗口状态分三条路径：
 
-**A. 窗口还在：恢复 → 最大化 → 置前**
+**A. 窗口还在且可见，或是最小化到任务栏：恢复 → 最大化 → 置前**
 
 - `EnumWindows` 枚举属于该应用所有 PID 的**顶层窗口**，不要求 `IsWindowVisible`：关闭到托盘的应用只是把主窗口 `SW_HIDE`（或 Electron 的 `win.hide()`）了，进程、窗口句柄、标题都还在；旧实现只接受可见窗口，所以关闭到托盘后点不开。实测该状态下窗口 `vis=0 icon=0 zoom=1`，矩形仍保留原位置。
 - 排除 owned 窗口（`GetWindow(hwnd, GW_OWNER) != 0`，如 Grok Bot 的 `Sand`、`Grok Bot Point and Chat` 等辅助窗）、`WS_EX_TOOLWINDOW` 工具窗、过小窗口；**最小化窗口的矩形在 `(-32000, -32000)` 且尺寸只有图标大小（典型 353×56）**，所以尺寸过滤对 `IsIconic` 的窗口跳过，否则最小化窗口会被误删；隐藏且无标题的窗口也排除。
 - 候选按 `(可见, 有标题, 是否最小化, 尺寸)` 排序：可见优先；都隐藏时「最小化」标记与大尺寸帮助选中真正的主窗口而不是隐藏辅助窗（例如 Tk 的 `TtkMonitorWindow`）。
-- 命中后依次 `ShowWindow`：已显示且非最小化的窗口直接 `SW_MAXIMIZE`；最小化（含最小化后隐藏）先 `SW_RESTORE`，单纯隐藏用 `SW_SHOW`，**等 200 ms 让应用处理完显示/还原、恢复渲染**，再 `SW_MAXIMIZE` 并等 80 ms 确认状态（避免「显示」与「最大化」紧挨着导致 Electron/Chromium 页面停在半恢复的假死状态）。置前只用 `BringWindowToTop` + `SetForegroundWindow`（失败时短暂重试），**不再对目标应用线程调用 `AttachThreadInput`**（跨进程共享输入队列会让隐藏窗口恢复后的页面失去响应）；仅在直接置前失败时临时挂接当前前台线程兜底。
+- `focus_window` 依次 `ShowWindow`：已显示且非最小化的窗口直接 `SW_MAXIMIZE`；最小化到任务栏先 `SW_RESTORE`（被应用自己隐藏的窗口对 Electron 走下面的 A0），**等 200 ms 让应用处理完显示/还原、恢复渲染**，再 `SW_MAXIMIZE` 并等 80 ms 确认状态（避免「显示」与「最大化」紧挨着导致页面停在半恢复的假死状态）。置前只用 `BringWindowToTop` + `SetForegroundWindow`（失败时短暂重试），**不再对目标应用线程调用 `AttachThreadInput`**（跨进程共享输入队列会让恢复后的页面失去响应）；仅在直接置前失败时临时挂接当前前台线程兜底。
+
+**A0. 关闭到托盘（隐藏）的 Electron 窗口：让应用自己重新显示**
+
+实测：ChatGPT（Electron）关闭到托盘后（`WM_CLOSE` → 隐藏，`vis=0 icon=0 zoom=1`），若由外部用 `ShowWindow(SW_SHOW)` 把隐藏窗口显示出来再最大化，窗口状态一切正常（可见、最大化、拿到前台、消息泵响应 `WM_NULL`），**但页面会停在隐藏时的状态——画面正常，鼠标悬停/点击/滚动全无反应（假死）**，之后再最小化还原、改尺寸也无法恢复。原因是 Chromium 的窗口可见性由应用自己的 `show()/hide()` 驱动，外部强行显示不会让渲染器恢复。
+
+因此 `LAUNCH_TARGETS` 给 Electron 系应用标了 `"wake": "reactivate"`（chatgpt、grok、cursor、antigravity；WorkBuddy 是 WebView2，外部 `ShowWindow` 恢复后依然可交互，保持原路径）。`_hidden_main_window` 判定主窗口处于隐藏状态（`IsWindowVisible=False`，无论隐藏前是否最小化——实测隐藏前最小化的窗口会带 `IsIconic` 标记，外部 `SW_RESTORE` 显示出来同样假死；仅最小化但可见的窗口不受影响，仍走 A 的 `SW_RESTORE`）时，`_focus_by_key` 不再直接 `ShowWindow`，而是后台 `start_reactivate`：
+
+1. 再次激活应用（exe 或 `explorer.exe shell:AppsFolder\<AppID>`），Electron 的单实例回调（`second-instance`）会自己 `show()/focus()` 已有窗口，渲染器与输入随之恢复；
+2. 轮询等待窗口自己显示出来（实测 ChatGPT 约 0.3~0.4 秒）；
+3. 再 `SW_MAXIMIZE` + 置前。2.5 秒内应用没有自己显示窗口，则退回 `focus_window` 的 Win32 显示路径。
 
 **B. 窗口不在（后台已彻底关闭，或只剩托盘进程没有窗口）：启动 → 等窗口 → 最大化**
 
-- 找到窗口时的恢复在 UI 线程同步完成（已显示的窗口毫秒级；隐藏/最小化窗口约 0.3~0.4 秒用于等待应用恢复渲染）；找不到窗口时启动守护线程 `_wake_worker` 并立即返回，面板不会卡住。同一应用同时只允许一个唤醒线程，启动过程中重复点击不会重复启动。
+- 找到窗口时的恢复在 UI 线程同步完成（已显示的窗口毫秒级；最小化窗口约 0.3~0.4 秒用于等待应用恢复渲染）；隐藏窗口的唤醒与找不到窗口时的启动都在后台线程完成，面板不会卡住。同一应用同时只允许一个唤醒线程，启动过程中重复点击不会重复启动。
 - 若上次采样仍有该应用的进程（托盘进程、正在启动），先轮询 `live_pids()` 等 2 秒看窗口是否出现；否则调用 `launch_app(key)`：
   - 先试常见安装路径的 exe（`%ProgramFiles%\WorkBuddy\WorkBuddy.exe`、`%ProgramFiles%\Grok Bot\Grok Bot.exe`、`%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe` 等）；
   - 再读注册表 `App Paths` 与卸载项的 `DisplayIcon`，按 exe 文件名找到实际安装位置（例如本机 Cursor 装在 `D:\Program Files\cursor\Cursor.exe`，静态路径找不到也能启动）；
@@ -363,8 +373,9 @@ py selftest.py
 - Cursor：持续高 CPU→执行中；回落 8 秒→完成且标注「可能已完成」；
 - Antigravity：基线不通知 / `status=RUNNING`→执行中且计时从 `last_user_input_time` 起 / 过程中不重复通知 / 回到 `IDLE`→完成+1 个通知+取 transcript 末条助手回复作摘要+耗时正确 / 同一轮不重复通知 / 完成态保持后回落 / 没看到 RUNNING 的快速完成轮次补报 / 无 transcript 退回标题 / 超过新鲜窗口不补弹 / 启动时进行中→执行中且完成后通知 / 进程退出→未运行。
 - 进程辅助：`live_pids()` 按 exe 名即时查到当前进程；查询不存在的进程名返回空列表。
+- 窗口唤醒：ChatGPT 等 Electron 应用关闭到托盘后走应用激活唤醒（避免页面假死）；WorkBuddy 保持 Win32 显示路径；隐藏（`withdraw`）的主窗口识别为「关闭到托盘」、可见窗口不算。
 
-当前结果：`ALL PASS`（70 项断言）。
+当前结果：`ALL PASS`（76 项断言）。
 
 ---
 

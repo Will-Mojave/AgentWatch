@@ -386,7 +386,12 @@ con.commit()
 
 
 def ag_iso(ts):
-    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ts)) + ".1930853+00:00"
+    # 保留 ts 的真实小数部分，否则「计时从 last_user_input_time 起算」会随运行时刻的秒内偏移随机失败
+    sec = int(ts)
+    us = int(round((ts - sec) * 1e6))
+    if us >= 1000000:
+        sec, us = sec + 1, 0
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(sec)) + ".%06d+00:00" % us
 
 
 def ag_set(cid, title, steps, lmt, status, lui, preview=None):
@@ -480,6 +485,25 @@ if _self_name.endswith(".exe"):
     _self_name = _self_name[:-4]
 check(os.getpid() in P.live_pids((_self_name,)), "live_pids 按 exe 名能找到当前进程")
 check(P.live_pids(("__no_such_app_agentwatch__",)) == [], "live_pids 对不存在的进程返回空列表")
+
+print("[Focus]")
+import agentwatch as AW  # noqa: E402
+check(AW._wake_mode("chatgpt") == "reactivate", "chatgpt 关闭到托盘后走应用激活唤醒（避免页面假死）")
+check(AW._wake_mode("workbuddy") is None, "workbuddy 保持 Win32 显示路径")
+check(AW._hidden_main_window([]) is None, "_hidden_main_window 对空 PID 列表返回 None")
+try:
+    import tkinter as _tk
+    _r = _tk.Tk()
+    _r.title("AgentWatchSelftest")
+    _r.geometry("260x80+10+10")
+    _r.update()
+    check(AW._hidden_main_window([os.getpid()]) is None, "可见窗口不算「关闭到托盘」")
+    _r.withdraw()
+    _r.update()
+    check(bool(AW._hidden_main_window([os.getpid()])), "隐藏（withdraw）的主窗口识别为「关闭到托盘」")
+    _r.destroy()
+except Exception as _exc:  # pragma: no cover
+    check(False, "隐藏窗口检测（Tk 不可用: %s）" % _exc)
 
 # ------------------------------------------------------------------ clean
 print()

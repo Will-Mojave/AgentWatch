@@ -401,8 +401,23 @@ def focus_window(pids):
     return False
 
 
+def _hidden_main_window(pids):
+    """主窗口是否处于「关闭到托盘」的隐藏状态（被应用自己隐藏，IsWindowVisible=False）；
+    是则返回其句柄，否则 None。隐藏前若处于最小化，会同时带 IsIconic 标记，同样算隐藏：
+    这种窗口用 SW_RESTORE 直接显示出来页面一样会假死。"""
+    cands = _window_candidates(pids)
+    if not cands:
+        return None
+    h, vis, iconic, title = cands[0]
+    if not vis:
+        return h
+    return None
+
+
 # 点击面板时，如果应用未运行（或没有可用窗口），用下面的配置启动/唤醒它。
 # 先尝试常见安装路径的 exe；都不存在时用 Store/UWP 风格的 AppID 通过 shell 激活。
+# "wake": "reactivate" 的应用（Electron/Chromium 系）在关闭到托盘后不能用 Win32 ShowWindow
+# 直接显示（页面会假死，见 _reactivate_worker），改为再次激活应用让它自己显示窗口。
 LAUNCH_TARGETS = {
     "workbuddy": {
         "exe": [r"%ProgramFiles%\WorkBuddy\WorkBuddy.exe",
@@ -412,24 +427,33 @@ LAUNCH_TARGETS = {
     "chatgpt": {
         "exe": [r"%LOCALAPPDATA%\Programs\ChatGPT\ChatGPT.exe"],
         "appid": ["OpenAI.Codex_2p2nqsd0c76g0!App"],
+        "wake": "reactivate",
     },
     "grok": {
         "exe": [r"%ProgramFiles%\Grok Bot\Grok Bot.exe",
                 r"%LOCALAPPDATA%\Programs\Grok Bot\Grok Bot.exe"],
         "appid": ["com.anysphere.sand"],
+        "wake": "reactivate",
     },
     "cursor": {
         "exe": [r"%LOCALAPPDATA%\Programs\cursor\Cursor.exe",
                 r"%LOCALAPPDATA%\Programs\Cursor\Cursor.exe",
                 r"%ProgramFiles%\Cursor\Cursor.exe"],
         "appid": ["Anysphere.Cursor"],
+        "wake": "reactivate",
     },
     "antigravity": {
         "exe": [r"%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe",
                 r"%ProgramFiles%\Antigravity\Antigravity.exe"],
         "appid": ["electron.app.Antigravity"],
+        "wake": "reactivate",
     },
 }
+
+
+def _wake_mode(key):
+    """应用的唤醒方式："reactivate" 表示隐藏到托盘后要借应用自身激活来恢复显示。"""
+    return (LAUNCH_TARGETS.get(key) or {}).get("wake")
 
 
 def _launch_env():
@@ -578,6 +602,49 @@ def start_wake(key, proc_names, had_pids):
                 _waking.discard(key)
 
     threading.Thread(target=run, daemon=True, name="AgentWatchWake-%s" % key).start()
+
+
+def _reactivate_worker(key, proc_names, pids):
+    """关闭到托盘的 Electron 应用：用 Win32 ShowWindow 直接显示隐藏窗口，窗口虽然能出现，
+    但 Chromium 页面会停在隐藏时的状态——画面正常，鼠标悬停/点击/滚动全无反应（假死）。
+    改为「再次激活应用」：Electron 单实例回调（second-instance）会自己 show/focus 已有窗口，
+    渲染与输入随之恢复；等应用自己把窗口显示出来后再最大化并置前。"""
+    launch_app(key)
+    deadline = time.time() + 2.5
+    while time.time() < deadline:
+        time.sleep(0.12)
+        cur_pids = P.live_pids(proc_names) or pids
+        cands = _window_candidates(cur_pids)
+        if not cands:
+            continue
+        h, vis, iconic, title = cands[0]     # 只关心主窗口候选
+        if vis and not iconic:
+            time.sleep(0.20)                 # 等应用完成显示/首帧
+            user32.ShowWindow(h, SW_MAXIMIZE)
+            time.sleep(0.08)
+            _bring_to_front(h)
+            return
+    # 应用没有自己显示窗口（没有单实例回调等）：退回 Win32 显示路径
+    focus_window(P.live_pids(proc_names) or pids)
+
+
+def start_reactivate(key, proc_names, pids):
+    """后台唤醒关闭到托盘的应用；同一应用同时只跑一个唤醒线程。"""
+    with _wake_lock:
+        if key in _waking:
+            return
+        _waking.add(key)
+
+    def run():
+        try:
+            _reactivate_worker(key, proc_names, pids)
+        except Exception:
+            pass
+        finally:
+            with _wake_lock:
+                _waking.discard(key)
+
+    threading.Thread(target=run, daemon=True, name="AgentWatchReactivate-%s" % key).start()
 
 
 # --------------------------------------------------------------------------
@@ -1193,6 +1260,10 @@ class AgentWatchApp:
         for prov in self.providers:
             if prov.key == key:
                 pids = pids_for(self.proc, prov.proc_names)
+                # 关闭到托盘（隐藏）的 Electron 窗口：交给应用自己重新显示，避免页面假死
+                if pids and _wake_mode(key) == "reactivate" and _hidden_main_window(pids):
+                    start_reactivate(key, tuple(prov.proc_names), pids)
+                    return
                 if focus_window(pids):
                     return
                 # 没找到可用窗口（进程不在 / 已彻底关闭 / 只剩托盘进程）：

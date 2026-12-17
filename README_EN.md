@@ -37,7 +37,7 @@ AgentWatch does **not** hook, proxy, or modify any of the monitored apps. It is 
 2. `—` collapses the panel into a mini pill; `✕` hides it to the system tray (monitoring continues, toasts still pop).
 3. Click a tray icon to toggle the panel; right-click it for show/hide, sound, autostart, quit.
 4. Click a row (or a toast) to open the corresponding app maximized in the foreground:
-   - minimized → restored, hidden-to-tray → shown again (the window is enumerated even while `IsWindowVisible` is false);
+   - minimized → restored; hidden-to-tray → the Electron app is re-activated (its single-instance callback shows the existing window itself; an external `ShowWindow` leaves Chromium pages visually fine but frozen), then maximized;
    - fully closed → launched in the background (common install paths, registry `App Paths` / uninstall `DisplayIcon`, then AppID via `shell:AppsFolder`), and maximized as soon as its window appears. Waiting happens off the UI thread.
 
 ## Build from source
