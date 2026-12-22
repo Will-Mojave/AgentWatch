@@ -13,6 +13,8 @@ AgentWatch 数据采集层。
   - Antigravity: 读 ~/.gemini/antigravity/conversation_summaries.db 的 conversation_summaries
                  （status=RUNNING/BUSY/CANCELING -> 执行中；回到 IDLE 即完成，取 brain 下的
                  transcript.jsonl 最后一条助手回复作为摘要，标题兜底）
+  - Gemini     : 读 %LOCALAPPDATA%/Google/Gemini/logs/gemini.log 的 turn_lifecycle 事件
+                 （网页每轮对话 emit start -> 执行中，complete -> 完成；日志不含正文，摘要为固定文案）
   - Cursor     : 无本地可读的会话状态，用进程 CPU 活动推断（忙 -> 空闲 = 可能完成）
   （build_providers() 的返回顺序即面板从上到下的行顺序）
 
@@ -1378,6 +1380,189 @@ class AntigravityProvider(BaseProvider):
         return self.out(), events
 
 
+# --------------------------------------------------------------------------
+# Google Gemini 桌面端
+# --------------------------------------------------------------------------
+
+
+class GeminiProvider(BaseProvider):
+    """Google Gemini 桌面端（Electron 封装 gemini.google.com，进程名 Gemini.exe）。
+
+    本地状态：`%LOCALAPPDATA%/Google/Gemini/logs/gemini.log` 里主进程记录的
+    turn_lifecycle 行（网页通过 IPC `gemini:notify-turn-lifecycle` 上报，只有两个相位）：
+      [turn_lifecycle] Received a web turn-lifecycle emit; phase and clientTools: start false
+      [turn_lifecycle] Received a web turn-lifecycle emit; phase and clientTools: complete false
+    行首时间戳为 UTC（形如 2026-12-22T05:36:43.619Z）。桌面端每次启动会把 gemini.log
+    轮转为 gemini.log.1 并新建 gemini.log，文件被截断/替换时按新文件重建基线。
+    日志只带相位、不带会话标题和回复正文，完成摘要用固定文案。
+    """
+
+    key = "gemini"
+    name = "Gemini"
+    proc_names = ("gemini",)
+    accent = "#8AB4F8"
+
+    TAIL_BYTES = 256 * 1024
+    FRESH_DONE = 30.0
+    DONE_HOLD = 20.0
+    STALE_WORKING = 1800.0
+
+    DONE_SUMMARY = "本轮回复已完成"
+
+    _TS_RE = re.compile(r"^\[([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z)\]")
+    _TURN_RE = re.compile(r"\[turn_lifecycle\][^\r\n]*phase and clientTools:\s*(start|complete)\b")
+
+    def __init__(self):
+        super().__init__()
+        if os.environ.get("AGENTWATCH_HOME"):
+            local = os.path.join(HOME, "AppData", "Local")
+        else:
+            local = os.environ.get("LOCALAPPDATA") or os.path.join(HOME, "AppData", "Local")
+        self.log_path = os.path.join(local, "Google", "Gemini", "logs", "gemini.log")
+        self._pos = None          # 已读到的文件偏移（None = 尚未建立基线）
+        self._partial = b""
+        self._since = None        # 当前这一轮的开始时间（epoch 秒）
+        self._turn_seq = 0
+
+    def _parse_line(self, line):
+        if "turn_lifecycle" not in line:
+            return None
+        m = self._TURN_RE.search(line)
+        if not m:
+            return None
+        ts = None
+        mt = self._TS_RE.match(line)
+        if mt:
+            ts = _iso_to_ts(mt.group(1))
+        return m.group(1), ts
+
+    def _baseline(self, size):
+        """首次读取 / 文件被轮转替换：回读尾部，重建「此刻是否在跑」，只建基线不通知。"""
+        start = max(0, size - self.TAIL_BYTES)
+        try:
+            with open(self.log_path, "rb") as f:
+                f.seek(start)
+                chunk = f.read(size - start)
+        except OSError:
+            self._pos = None
+            return None
+        idx = chunk.rfind(b"\n")
+        if idx < 0:
+            self._pos = start
+            self._partial = chunk
+            return None
+        raw_lines = chunk[:idx].split(b"\n")
+        if start > 0:
+            raw_lines = raw_lines[1:]       # 第一行可能被截断
+        self._pos = start + idx + 1
+        self._partial = b""
+        since = None
+        for raw in raw_lines:
+            p = self._parse_line(raw.decode("utf-8", "ignore"))
+            if not p:
+                continue
+            phase, ts = p
+            if phase == "start":
+                if since is None:
+                    since = ts
+            else:
+                since = None
+        self._since = since
+        return since
+
+    def _poll(self, now, proc):
+        events = []
+        running, _, _ = self._cpu_of(proc, self.proc_names)
+        if not running:
+            self._off()
+            self._pos = None
+            self._partial = b""
+            self._since = None
+            return self.out(), events
+        try:
+            st = os.stat(self.log_path)
+        except OSError:
+            if self.state != "working":
+                if self.state == "done" and self.done_at and (now - self.done_at) <= self.DONE_HOLD:
+                    return self.out(), events
+                self._idle(now)
+            return self.out(), events
+
+        if self._pos is None:
+            since = self._baseline(st.st_size)
+            if since is not None:
+                self._working(now, min(since, now))
+                self.note = "处理中"
+            elif self.state == "off":
+                self._idle(now)
+            return self.out(), events
+
+        if st.st_size < self._pos:
+            # 日志被轮转/截断（桌面端每次启动新建 gemini.log）：重建基线
+            was = self._since if self.state == "working" else None
+            since = self._baseline(st.st_size)
+            if since is not None:
+                self._working(now, min(since, now))
+                self.note = "处理中"
+            elif was is not None:
+                self._turn_seq += 1
+                eid = "gm:rot:%d:%d" % (int(now), self._turn_seq)
+                self._done(now, eid, self.DONE_SUMMARY, events, msg_time=now, since_hint=was)
+            return self.out(), events
+
+        if st.st_size > self._pos:
+            try:
+                with open(self.log_path, "rb") as f:
+                    f.seek(self._pos)
+                    chunk = f.read(st.st_size - self._pos)
+            except OSError:
+                chunk = b""
+            if chunk:
+                self._pos += len(chunk)
+                chunk = self._partial + chunk
+                parts = chunk.split(b"\n")
+                self._partial = parts.pop()
+                for raw in parts:
+                    p = self._parse_line(raw.decode("utf-8", "ignore"))
+                    if not p:
+                        continue
+                    phase, ts = p
+                    ts = ts or now
+                    if phase == "start":
+                        if self._since is None:
+                            self._since = ts
+                            self._turn_seq += 1
+                        self._working(now, ts)
+                        self.note = "处理中"
+                    else:
+                        since = self._since
+                        self._since = None
+                        if since is None:
+                            continue
+                        if (now - ts) <= self.FRESH_DONE:
+                            eid = "gm:%d:%d" % (int(round(ts * 1000)), self._turn_seq)
+                            self._done(now, eid, self.DONE_SUMMARY, events, msg_time=ts, since_hint=since)
+                        else:
+                            self.last_event_id = "gm:%d:%d" % (int(round(ts * 1000)), self._turn_seq)
+                            self.last_summary = self.DONE_SUMMARY
+                            self.state = "idle"
+                            self.done_at = ts
+                            self.working_since = None
+                            self.note = ""
+
+        if self.state == "working":
+            if self._since is not None and now - self._since > self.STALE_WORKING:
+                self._since = None
+                self._idle(now, "上次会话未正常收尾")
+            else:
+                self.note = "处理中"
+            return self.out(), events
+        if self.state == "done" and self.done_at and (now - self.done_at) <= self.DONE_HOLD:
+            return self.out(), events
+        self._idle(now)
+        return self.out(), events
+
+
 def build_providers():
     return [WorkBuddyProvider(), CodexProvider(), GrokProvider(),
-            AntigravityProvider(), CursorProvider()]
+            AntigravityProvider(), GeminiProvider(), CursorProvider()]

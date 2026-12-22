@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 AgentWatch — 桌面悬浮监控条
-实时显示 WorkBuddy / ChatGPT / Grok Bot / Antigravity / Cursor 的工作状态，
+实时显示 WorkBuddy / ChatGPT / Grok Bot / Antigravity / Gemini / Cursor 的工作状态，
 智能体任务完成时在屏幕右下角弹出完成通知卡片。
 
 运行：py agentwatch.py        （无控制台：pyw agentwatch.py）
@@ -10,6 +10,7 @@ AgentWatch — 桌面悬浮监控条
 """
 import ctypes
 import ctypes.wintypes as wt
+import glob
 import json
 import math
 import os
@@ -59,8 +60,8 @@ C_TOAST_TITLE = "#F3F6FC"
 C_TOAST_SUB = "#8E9CB4"
 C_TOAST_BODY = "#C9D4E6"
 
-# 像素基准尺寸（96 DPI）
-PANEL_W, PANEL_H = 328, 300
+# 像素基准尺寸（96 DPI）；面板高度 = 标题栏 42 + 每个被监控应用一行 50 + 底部留白 8
+PANEL_W, PANEL_H = 328, 42 + 50 * 6 + 8
 HEADER_H = 42
 ROW_H = 50
 PILL_W, PILL_H = 158, 36
@@ -448,6 +449,15 @@ LAUNCH_TARGETS = {
         "appid": ["electron.app.Antigravity"],
         "wake": "reactivate",
     },
+    "gemini": {
+        # 官方桌面端装在 %LOCALAPPDATA%\Google\Gemini\app-<版本>\ 下，版本号会随更新变化，
+        # 顶层 Gemini.exe 是启动器桩（注册表 DisplayIcon 也指向它），通配路径兜底
+        "exe": [r"%LOCALAPPDATA%\Google\Gemini\Gemini.exe",
+                r"%LOCALAPPDATA%\Google\Gemini\GeminiAppLauncher.exe",
+                r"%LOCALAPPDATA%\Google\Gemini\app-*\Gemini.exe"],
+        "appid": ["com.google.Gemini"],
+        "wake": "reactivate",
+    },
 }
 
 
@@ -529,6 +539,12 @@ def launch_app(key):
     exes = []
     for raw in raws:
         p = os.path.expandvars(raw)
+        if "*" in p:
+            # 版本号目录（如 app-*\Gemini.exe）：取排序最靠后的匹配
+            for hit in sorted(glob.glob(p), reverse=True):
+                if os.path.isfile(hit) and hit not in exes:
+                    exes.append(hit)
+            continue
         if os.path.isfile(p) and p not in exes:
             exes.append(p)
     for p in _registry_exes([os.path.basename(os.path.expandvars(raw)) for raw in raws]):
@@ -859,7 +875,7 @@ class AgentWatchApp:
         # 标题下的分隔线
         p.create_line(self.S(14), self.S(HEADER_H - 2), W - self.S(14), self.S(HEADER_H - 2), fill=C_SEP)
 
-        # 4 行
+        # 每个被监控应用一行
         self.rows = []
         y0 = self.S(HEADER_H)
         rh = self.S(ROW_H)

@@ -531,6 +531,116 @@ check(st["state"] == "off" and not ev, "进程退出 -> 未运行")
 
 con.close()
 
+# ------------------------------------------------------------------ Gemini
+print("[Gemini]")
+gm = P.GeminiProvider()
+gm.log_path = os.path.join(FAKE, "gemini", "logs", "gemini.log")
+proc_gm = {"gemini": {"pids": [6, 7, 8], "cpu": 0.0}}
+
+
+def gm_iso(ts):
+    sec = int(ts)
+    ms = int(round((ts - sec) * 1000))
+    if ms >= 1000:
+        sec, ms = sec + 1, 0
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(sec)) + ".%03dZ" % ms
+
+
+def gm_line(ts, phase, tools="false"):
+    return ("[%s] [INFO] [turn_lifecycle] Received a web turn-lifecycle emit; "
+            "phase and clientTools: %s %s\n" % (gm_iso(ts), phase, tools))
+
+
+gt0 = t0 + 300
+# 历史一轮（已结束）作基线，混入无关日志行
+w(gm.log_path, "[%s] [INFO] [helper_ipc] Sending command to helper: SET_CRASH_ANNOTATION\n" % gm_iso(gt0 - 120))
+w(gm.log_path, gm_line(gt0 - 100, "start") + gm_line(gt0 - 92, "complete"), "a")
+st, ev = gm.poll(gt0 - 90, proc_gm)
+check(st["state"] == "idle" and not ev, "启动基线：历史 turn_lifecycle 不通知 -> idle")
+
+# 新的一轮开始
+gs1 = gt0 + 1
+w(gm.log_path, gm_line(gs1, "start"), "a")
+st, ev = gm.poll(gt0 + 1.5, proc_gm)
+check(st["state"] == "working" and not ev and st["note"] == "处理中", "turn start -> 执行中")
+check(st["since"] is not None and abs(st["since"] - gs1) < 0.01, "计时从 turn start 的时间戳起算")
+st, ev = gm.poll(gt0 + 3.0, proc_gm)
+check(st["state"] == "working" and not ev, "执行中不重复通知")
+
+# 完成
+gd1 = gt0 + 10
+w(gm.log_path, gm_line(gd1, "complete"), "a")
+st, ev = gm.poll(gt0 + 10.5, proc_gm)
+check(st["state"] == "done" and len(ev) == 1, "turn complete -> done + 1 个通知")
+check(ev and ev[0]["app"] == "Gemini" and ev[0]["summary"] == "本轮回复已完成", "摘要为固定文案")
+check(ev and ev[0]["duration"] is not None and abs(ev[0]["duration"] - 9.5) < 1.0,
+      "耗时从 turn start 起算: %.2f" % (ev[0]["duration"] if ev else -1))
+st, ev = gm.poll(gt0 + 11.0, proc_gm)
+check(st["state"] == "done" and not ev, "同一轮不重复通知")
+st, ev = gm.poll(gt0 + 35.0, proc_gm)
+check(st["state"] == "idle" and not ev, "完成态保持 20s 后回落 idle")
+
+# 两次轮询之间就结束的一轮（start 和 complete 一次读到）
+gs2, gd2 = gt0 + 40, gt0 + 44
+w(gm.log_path, gm_line(gs2, "start") + gm_line(gd2, "complete"), "a")
+st, ev = gm.poll(gt0 + 45.0, proc_gm)
+check(st["state"] == "done" and len(ev) == 1 and abs(ev[0]["duration"] - 5.0) < 1.0,
+      "没看到 start 的快速完成轮次也能补报")
+
+# 被切成两半的行（写到一半）：没换行前不算，补齐后才生效
+gs3, gd3 = gt0 + 50, gt0 + 55
+line = gm_line(gs3, "start")
+w(gm.log_path, line[:40], "a")
+st, ev = gm.poll(gt0 + 50.2, proc_gm)
+check(st["state"] != "working" and not ev, "半行日志不误判")
+w(gm.log_path, line[40:], "a")
+st, ev = gm.poll(gt0 + 50.5, proc_gm)
+check(st["state"] == "working" and not ev, "补齐换行后才进入执行中")
+w(gm.log_path, gm_line(gd3, "complete"), "a")
+st, ev = gm.poll(gt0 + 55.5, proc_gm)
+check(st["state"] == "done" and len(ev) == 1, "补齐后的轮次正常完成")
+
+# 日志里只有 complete 没有 start（起点在基线之前）：不误报
+w(gm.log_path, gm_line(gt0 + 60, "complete"), "a")
+st, ev = gm.poll(gt0 + 60.5, proc_gm)
+check(st["state"] != "working" and not ev, "孤立的 complete 不误报完成")
+
+# 启动时正在执行 -> 直接执行中；之后补上 complete 正常通知
+gm2 = P.GeminiProvider()
+gm2.log_path = os.path.join(FAKE, "gemini2", "gemini.log")
+t_start = gt0 + 100
+w(gm2.log_path, gm_line(t_start - 30, "start") + gm_line(t_start - 20, "complete")
+  + gm_line(t_start, "start"))
+st, ev = gm2.poll(t_start + 0.5, proc_gm)
+check(st["state"] == "working" and not ev and abs(st["since"] - t_start) < 0.01,
+      "启动时已在执行中 -> 直接显示执行中、不通知")
+w(gm2.log_path, gm_line(t_start + 8, "complete"), "a")
+st, ev = gm2.poll(t_start + 8.5, proc_gm)
+check(st["state"] == "done" and len(ev) == 1 and abs(ev[0]["duration"] - 8.0) < 1.0,
+      "启动时进行中的轮次完成后正常通知")
+st, ev = gm2.poll(t_start + 9.0, {})
+check(st["state"] == "off" and not ev, "Gemini 进程退出 -> 未运行")
+
+# 桌面端重启导致日志轮转（文件被截断重写）：执行中被中断 -> 收尾为完成
+gm3 = P.GeminiProvider()
+gm3.log_path = os.path.join(FAKE, "gemini3", "gemini.log")
+w(gm3.log_path, gm_line(t_start - 10, "start"))
+st, ev = gm3.poll(t_start + 1, proc_gm)
+check(st["state"] == "working", "轮转前处于执行中")
+w(gm3.log_path, "[%s] [INFO] [window_manager] WebContents did-finish-load: https://gemini.google.com/app\n"
+  % gm_iso(t_start + 5), "w")       # 新文件变小，且没有新的 turn
+st, ev = gm3.poll(t_start + 6, proc_gm)
+check(st["state"] == "done" and len(ev) == 1, "执行中遇到日志轮转（应用重启）-> 收尾为完成")
+
+# 一直等不到 complete 的轮次过期回落
+gm3_stale = P.GeminiProvider()
+gm3_stale.log_path = os.path.join(FAKE, "gemini4", "gemini.log")
+w(gm3_stale.log_path, gm_line(t_start, "start"))
+st, ev = gm3_stale.poll(t_start + 1, proc_gm)
+check(st["state"] == "working", "新实例读到 start -> 执行中")
+st, ev = gm3_stale.poll(t_start + 1 + P.GeminiProvider.STALE_WORKING + 1, proc_gm)
+check(st["state"] == "idle" and not ev and st["note"] == "上次会话未正常收尾", "长时间等不到 complete -> 过期回落空闲")
+
 # ------------------------------------------------------------------ live_pids
 print("[Process]")
 _self_name = os.path.basename(sys.executable).lower()
@@ -538,12 +648,14 @@ if _self_name.endswith(".exe"):
     _self_name = _self_name[:-4]
 check(os.getpid() in P.live_pids((_self_name,)), "live_pids 按 exe 名能找到当前进程")
 check(P.live_pids(("__no_such_app_agentwatch__",)) == [], "live_pids 对不存在的进程返回空列表")
-check([p.key for p in P.build_providers()] == ["workbuddy", "chatgpt", "grok", "antigravity", "cursor"],
-      "面板行顺序：WorkBuddy / ChatGPT / Grok Bot / Antigravity / Cursor（Cursor 在最下面）")
+check([p.key for p in P.build_providers()] == ["workbuddy", "chatgpt", "grok", "antigravity", "gemini", "cursor"],
+      "面板行顺序：WorkBuddy / ChatGPT / Grok Bot / Antigravity / Gemini / Cursor（Gemini 倒数第二、Cursor 最下面）")
 
 print("[Focus]")
 import agentwatch as AW  # noqa: E402
 check(AW._wake_mode("chatgpt") == "reactivate", "chatgpt 关闭到托盘后走应用激活唤醒（避免页面假死）")
+check(AW._wake_mode("gemini") == "reactivate", "gemini 关闭到托盘后走应用激活唤醒（避免页面假死）")
+check("gemini" in AW.LAUNCH_TARGETS, "LAUNCH_TARGETS 含 gemini 启动配置")
 check(AW._wake_mode("workbuddy") is None, "workbuddy 保持 Win32 显示路径")
 check(AW._hidden_main_window([]) is None, "_hidden_main_window 对空 PID 列表返回 None")
 try:

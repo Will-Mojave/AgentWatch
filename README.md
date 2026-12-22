@@ -1,6 +1,6 @@
 # AgentWatch
 
-> 桌面 AI 智能体悬浮监控条 —— 一块常驻桌面角落的轻量面板，实时显示 **WorkBuddy / ChatGPT（Codex 桌面端）/ Grok Bot / Antigravity / Cursor** 是在干活、空闲还是没开；任何智能体任务一完成，屏幕右下角立刻弹出一张带**摘要 + 耗时**的通知卡片。
+> 桌面 AI 智能体悬浮监控条 —— 一块常驻桌面角落的轻量面板，实时显示 **WorkBuddy / ChatGPT（Codex 桌面端）/ Grok Bot / Antigravity / Gemini / Cursor** 是在干活、空闲还是没开；任何智能体任务一完成，屏幕右下角立刻弹出一张带**摘要 + 耗时**的通知卡片。
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4)](#兼容性)
 [![Python](https://img.shields.io/badge/Python-3.10%2B%20(tkinter)-3776AB)](https://www.python.org/)
@@ -15,7 +15,7 @@
 
 ## 一、它解决什么问题：工作场景
 
-现在很多人同时开着好几个桌面智能体：WorkBuddy 在写报告、Codex（ChatGPT 桌面端）在改代码、Grok Bot 在查资料、Cursor 在跑重构、Antigravity 在写代码。它们共同的痛点是——**发出指令后不知道它还在不在干、什么时候能干完，只能反复切窗口看**。
+现在很多人同时开着好几个桌面智能体：WorkBuddy 在写报告、Codex（ChatGPT 桌面端）在改代码、Grok Bot 在查资料、Cursor 在跑重构、Antigravity 和 Gemini 在写代码、查资料。它们共同的痛点是——**发出指令后不知道它还在不在干、什么时候能干完，只能反复切窗口看**。
 
 AgentWatch 面向的就是这些场景：
 
@@ -40,7 +40,7 @@ WorkBuddy 中途会输出「我先看一下……」这类过程性说明，但�
 
 ## 二、功能特性
 
-- **五应用同屏监控**：WorkBuddy、ChatGPT（Codex 桌面端）、Grok Bot、Antigravity（Google）、Cursor，一行一个状态（面板从上到下同此顺序，Cursor 在最下面）。
+- **六应用同屏监控**：WorkBuddy、ChatGPT（Codex 桌面端）、Grok Bot、Antigravity（Google）、Gemini（Google 桌面端）、Cursor，一行一个状态（面板从上到下同此顺序，Gemini 倒数第二、Cursor 在最下面）。
 - **四态展示**：`未运行` / `空闲` / `执行中 + 实时计时 + 阶段提示` / `✓ 完成 HH:MM`。
 - **完成通知卡片**：右下角滑入，显示应用名、完成时间、耗时、摘要（最多两行）；点击卡片定位应用；连续完成自动排队。
 - **点一下就能打开**：点击任意一行即打开对应应用并最大化置前——已最小化会还原；关闭到托盘（窗口被隐藏、进程仍在）会重新显示；后台彻底退出则自动启动并等窗口出现后最大化。等待在后台线程完成，不阻塞面板。
@@ -49,7 +49,7 @@ WorkBuddy 中途会输出「我先看一下……」这类过程性说明，但�
 - **界面细节**：无边框圆角卡片、置顶、可拖动并记忆位置（多显示器间可自由拖拽，跨屏自动按该屏 DPI 缩放）、执行中呼吸光环、按钮悬停高亮、每显示器 DPI 感知（本机主屏 225% / 副屏 125% 都清晰且尺寸自适应）。
 - **零侵入、纯本地**：不 hook 进程、不抓包、不上传任何数据；只读各应用自己的本地会话文件 + 进程 CPU 时间。
 - **单文件 EXE**：`AgentWatch.exe` 约 19 MB，内置 Python 运行时与依赖，用户机器无需安装 Python。
-- **单实例**：重复启动不会出现第二个面板；离线自检脚本 `selftest.py` 覆盖所有状态迁移（86 项断言）。
+- **单实例**：重复启动不会出现第二个面板；离线自检脚本 `selftest.py` 覆盖所有状态迁移（108 项断言）。
 
 ---
 
@@ -102,6 +102,7 @@ flowchart LR
         A3B["桌面端 ChatGPT 模式<br/>Codex/Logs 桌面日志 + sqlite/codex.db"]
         A4["Grok Bot 持久化<br/>AppData/Roaming/Grok Bot/.../*.blob"]
         A5["Antigravity 会话摘要 + 回复正文<br/>~/.gemini/antigravity/conversation_summaries.db + brain/transcript"]
+        A6["Gemini 桌面端日志<br/>%LOCALAPPDATA%/Google/Gemini/logs/gemini.log"]
     end
 
     subgraph 采集层["Provider 层（每 450ms 轮询）"]
@@ -111,6 +112,7 @@ flowchart LR
         P3["GrokProvider"]
         P4["CursorProvider<br/>CPU 启发式"]
         P5["AntigravityProvider"]
+        P6["GeminiProvider"]
     end
 
     subgraph 逻辑层["状态机（每个 Provider 各自维护）"]
@@ -129,8 +131,9 @@ flowchart LR
     A3B --> P2
     A4 --> P3
     A5 --> P5
-    P0 --> P1 & P2 & P3 & P4 & P5
-    P1 & P2 & P3 & P4 & P5 --> S
+    A6 --> P6
+    P0 --> P1 & P2 & P3 & P4 & P5 & P6
+    P1 & P2 & P3 & P4 & P5 & P6 --> S
     S -- "状态变化" --> U1
     S -- "完成事件" --> U2
     S -- "执行中数量" --> U3
@@ -149,7 +152,7 @@ flowchart LR
 
 ### 2. 各应用的信号解析
 
-五个应用的可观测性完全不同，所以每个应用一个 Provider，**能拿到显式事件的用事件，拿不到的才退回启发式**。
+六个应用的可观测性完全不同，所以每个应用一个 Provider，**能拿到显式事件的用事件，拿不到的才退回启发式**。
 
 | 应用 | 读取的本地文件 | 判定依据 | 判定精度 |
 | --- | --- | --- | --- |
@@ -158,6 +161,7 @@ flowchart LR
 | Grok Bot | `%APPDATA%/Grok Bot/sand-client-persistence/*.blob`（JSON，含 `value.entries`） | 条目类型 + 条目时间戳静默 + 进程 CPU | ⚠️ 启发式 |
 | Cursor | 无本地会话可读（3.x 会话在云端） | 进程 CPU 活动 | ⚠️ 纯推断 |
 | Antigravity（Google） | `~/.gemini/antigravity/conversation_summaries.db`（表 `conversation_summaries`）+ `brain/<会话id>/.system_generated/logs/transcript.jsonl` | `status` 为 `CASCADE_RUN_STATUS_RUNNING/BUSY/CANCELING` → 执行中；回到 `IDLE` → 完成，取 transcript 末条助手回复作摘要 | ✅ 事件级，精确 |
+| Gemini（Google 桌面端） | `%LOCALAPPDATA%/Google/Gemini/logs/gemini.log` | `[turn_lifecycle]` 事件：`phase and clientTools: start` → 执行中，`complete` → 完成 | ✅ 事件级，精确（摘要为固定文案） |
 
 下面逐个说明。
 
@@ -278,6 +282,23 @@ Antigravity 桌面端（Antigravity Hub，进程名 `Antigravity.exe`）把每�
 5. **基线 / 过期**：启动时进行中的会话直接显示「执行中」但不通知，等它结束再通知；历史 `IDLE` 行只展示最近标题。停在 `RUNNING` 超过 30 分钟无更新则回落空闲并提示「上次会话未正常收尾」。
 6. 进程退出 → 未运行并清空跟踪状态，下次启动重新建立基线。
 
+#### 2.6 Gemini（Google 桌面端）—— 桌面端日志里的 turn_lifecycle 事件
+
+Gemini 桌面端（Electron 封装 `gemini.google.com`，进程名 `Gemini.exe`，装在 `%LOCALAPPDATA%\Google\Gemini\app-<版本>\`）把网页上报的每轮对话生命周期写进自己的日志 `%LOCALAPPDATA%\Google\Gemini\logs\gemini.log`（行首时间戳为 UTC）：
+
+```text
+[2026-12-22T05:36:43.619Z] [INFO] [turn_lifecycle] Received a web turn-lifecycle emit; phase and clientTools: start false
+[2026-12-22T05:36:52.254Z] [INFO] [turn_lifecycle] Received a web turn-lifecycle emit; phase and clientTools: complete false
+```
+
+这是网页通过预加载脚本的 `notifyTurnLifecycle()` → IPC `gemini:notify-turn-lifecycle` 发给主进程的，只有 `start` / `complete` 两个相位（主进程收到其它相位会忽略）。判定规则：
+
+1. **执行中**：读到 `start` → 执行中，计时起点取该行时间戳（UTC 转 epoch）；同一轮重复 `start` 不重置起点。
+2. **完成**：读到 `complete` → 完成，`event_id = gm:<complete 时间戳毫秒>:<轮次序号>` 去重；耗时从 `start` 算起。
+3. **摘要**：日志只带相位，不带会话标题和回复正文，摘要固定为「本轮回复已完成」。
+4. **增量读取**：按字节偏移只读新增内容，保留未换行的半行等补齐；桌面端每次启动会把 `gemini.log` 轮转为 `gemini.log.1` 并新建 `gemini.log`，检测到文件变短/被替换时重建基线——若轮转前正在执行（应用被重启），把这一轮收尾为完成。
+5. **基线 / 过期**：启动时回读尾部，最后是未闭合的 `start` 就直接显示「执行中」不通知，等到 `complete` 再通知；停在 `start` 超过 30 分钟无 `complete` 则回落空闲并提示「上次会话未正常收尾」。两次轮询间就结束的轮次（一次读到 `start`+`complete`）照样补报；孤立的 `complete` 不误报。进程退出 → 未运行并清空跟踪状态。
+
 ### 3. 状态机：如何把连续信号变成「一次完成」事件
 
 ```mermaid
@@ -298,10 +319,10 @@ stateDiagram-v2
 每个 Provider 共享 `BaseProvider` 的几条铁律：
 
 - **基线（`started`）**：启动后的第一次 poll 只记录现场（如果当时正在执行，就把计时起点设为进行中事件的时间），**绝不**把历史完成当新完成推通知。顺带一个体验细节：基线时若最后状态是「完成」，状态记为 `idle` 并展示摘要，而不是假装「刚刚完成」。
-- **事件去重**：每个完成都带唯一 `event_id`（WorkBuddy 消息 id / Codex `turn_id` / ChatGPT 云端会话 `会话 id + source_updated_at` / Grok 条目 id / Cursor 任务序号 / Antigravity `会话 id + last_user_input_time`），与 `last_event_id` 相同就不再触发；同一轮完成只弹一次。
-- **新鲜度窗口**：只有距现在足够近的完成才弹通知（WorkBuddy/Codex ≤ 20 秒，Grok ≤ 30 秒），避免启动或文件同步时把旧结论当新完成。
-- **过期保护**：长时间停在「进行中」但底层文件/条目早已不再更新的异常状态会自动回落为空闲并给出提示（WorkBuddy 600 秒、Codex 900 秒、Grok 300 秒 + CPU 低）。
-- **耗时计算**：`duration = 完成检测时刻 − 本轮开始时刻`（本轮 user 消息 / `task_started` / 最后 `user` 条目 / Cursor 首次高 CPU 时刻 / Antigravity `last_user_input_time`）。
+- **事件去重**：每个完成都带唯一 `event_id`（WorkBuddy 消息 id / Codex `turn_id` / ChatGPT 云端会话 `会话 id + source_updated_at` / Grok 条目 id / Cursor 任务序号 / Antigravity `会话 id + last_user_input_time` / Gemini `complete 时间戳 + 轮次序号`），与 `last_event_id` 相同就不再触发；同一轮完成只弹一次。
+- **新鲜度窗口**：只有距现在足够近的完成才弹通知（WorkBuddy/Codex ≤ 20 秒，Grok ≤ 30 秒，Gemini ≤ 30 秒），避免启动或文件同步时把旧结论当新完成。
+- **过期保护**：长时间停在「进行中」但底层文件/条目早已不再更新的异常状态会自动回落为空闲并给出提示（WorkBuddy 600 秒、Codex 900 秒、Grok 300 秒 + CPU 低、Antigravity/Gemini 1800 秒）。
+- **耗时计算**：`duration = 完成检测时刻 − 本轮开始时刻`（本轮 user 消息 / `task_started` / 最后 `user` 条目 / Cursor 首次高 CPU 时刻 / Antigravity `last_user_input_time` / Gemini `start` 时间戳）。
 - **摘要清洗**：`clean_summary()` 去掉代码块、Markdown 符号、链接、表格分隔行，合并换行与空白，截断到 96 字符以内。
 
 ### 4. UI 与通知层
@@ -328,7 +349,7 @@ stateDiagram-v2
 
 实测：ChatGPT（Electron）关闭到托盘后（`WM_CLOSE` → 隐藏，`vis=0 icon=0 zoom=1`），若由外部用 `ShowWindow(SW_SHOW)` 把隐藏窗口显示出来再最大化，窗口状态一切正常（可见、最大化、拿到前台、消息泵响应 `WM_NULL`），**但页面会停在隐藏时的状态——画面正常，鼠标悬停/点击/滚动全无反应（假死）**，之后再最小化还原、改尺寸也无法恢复。原因是 Chromium 的窗口可见性由应用自己的 `show()/hide()` 驱动，外部强行显示不会让渲染器恢复。
 
-因此 `LAUNCH_TARGETS` 给 Electron 系应用标了 `"wake": "reactivate"`（chatgpt、grok、cursor、antigravity；WorkBuddy 是 WebView2，外部 `ShowWindow` 恢复后依然可交互，保持原路径）。`_hidden_main_window` 判定主窗口处于隐藏状态（`IsWindowVisible=False`，无论隐藏前是否最小化——实测隐藏前最小化的窗口会带 `IsIconic` 标记，外部 `SW_RESTORE` 显示出来同样假死；仅最小化但可见的窗口不受影响，仍走 A 的 `SW_RESTORE`）时，`_focus_by_key` 不再直接 `ShowWindow`，而是后台 `start_reactivate`：
+因此 `LAUNCH_TARGETS` 给 Electron 系应用标了 `"wake": "reactivate"`（chatgpt、grok、cursor、antigravity、gemini；WorkBuddy 是 WebView2，外部 `ShowWindow` 恢复后依然可交互，保持原路径）。`_hidden_main_window` 判定主窗口处于隐藏状态（`IsWindowVisible=False`，无论隐藏前是否最小化——实测隐藏前最小化的窗口会带 `IsIconic` 标记，外部 `SW_RESTORE` 显示出来同样假死；仅最小化但可见的窗口不受影响，仍走 A 的 `SW_RESTORE`）时，`_focus_by_key` 不再直接 `ShowWindow`，而是后台 `start_reactivate`：
 
 1. 再次激活应用（exe 或 `explorer.exe shell:AppsFolder\<AppID>`），Electron 的单实例回调（`second-instance`）会自己 `show()/focus()` 已有窗口，渲染器与输入随之恢复；
 2. 轮询等待窗口自己显示出来（实测 ChatGPT 约 0.3~0.4 秒）；
@@ -338,9 +359,9 @@ stateDiagram-v2
 
 - 找到窗口时的恢复在 UI 线程同步完成（已显示的窗口毫秒级；最小化窗口约 0.3~0.4 秒用于等待应用恢复渲染）；隐藏窗口的唤醒与找不到窗口时的启动都在后台线程完成，面板不会卡住。同一应用同时只允许一个唤醒线程，启动过程中重复点击不会重复启动。
 - 若上次采样仍有该应用的进程（托盘进程、正在启动），先轮询 `live_pids()` 等 2 秒看窗口是否出现；否则调用 `launch_app(key)`：
-  - 先试常见安装路径的 exe（`%ProgramFiles%\WorkBuddy\WorkBuddy.exe`、`%ProgramFiles%\Grok Bot\Grok Bot.exe`、`%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe` 等）；
-  - 再读注册表 `App Paths` 与卸载项的 `DisplayIcon`，按 exe 文件名找到实际安装位置（例如本机 Cursor 装在 `D:\Program Files\cursor\Cursor.exe`，静态路径找不到也能启动）；
-  - 都找不到时用 AppID 经 `explorer.exe shell:AppsFolder\<AppID>` 激活 Store 包或已注册应用（ChatGPT `OpenAI.Codex_2p2nqsd0c76g0!App`、`WorkBuddy.WorkBuddy`、`com.anysphere.sand`、`Anysphere.Cursor`、`electron.app.Antigravity`）；
+  - 先试常见安装路径的 exe（`%ProgramFiles%\WorkBuddy\WorkBuddy.exe`、`%ProgramFiles%\Grok Bot\Grok Bot.exe`、`%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe`、`%LOCALAPPDATA%\Google\Gemini\Gemini.exe` 及其版本目录通配 `app-*\Gemini.exe` 等）；
+  - 再读注册表 `App Paths` 与卸载项的 `DisplayIcon`，按 exe 文件名找到实际安装位置（例如本机 Cursor 装在 `D:\Program Files\cursor\Cursor.exe`、Gemini 桌面端在 `%LOCALAPPDATA%\Google\Gemini\app-1.29.2\`，静态路径找不到也能启动）；
+  - 都找不到时用 AppID 经 `explorer.exe shell:AppsFolder\<AppID>` 激活 Store 包或已注册应用（ChatGPT `OpenAI.Codex_2p2nqsd0c76g0!App`、`WorkBuddy.WorkBuddy`、`com.anysphere.sand`、`Anysphere.Cursor`、`electron.app.Antigravity`、`com.google.Gemini`）；
   - 启动子进程前清掉 `ELECTRON_RUN_AS_NODE` / `NODE_OPTIONS`：从 Electron 类应用终端启动 AgentWatch 时会继承这两个变量，导致新启动的 Electron 应用秒退。
 - 启动后每 0.3 秒轮询进程与窗口，窗口一出现就恢复/最大化/置前；连续看到约 2 秒后再确认一次（应对启动画面、应用加载完成后把窗口改回默认大小或抢走焦点），最长等 25 秒。
 
@@ -373,11 +394,12 @@ py selftest.py
 - ChatGPT 桌面端（云端会话）：基线不通知 / 本地 Work 会话路由创建→执行中（计时从路由时间起）/ 仅 `captured` 绑定不算执行中 / 目录已刷新但路由未结束→收尾中不抢跑 / 路由取消→完成+清洗后的会话标题+耗时 / 不重复通知 / 完成态保持后回落 / 路由先取消目录未同步→宽限兜底完成 / `statusAfter=active-tpp-turn` 日志驱动执行中 / 启动时正在执行→回读日志尾部识别 / 新版日志的裸 UUID 与 `client-new-thread:` 路由 ID→执行中→完成 / 进程退出→未运行；
 - Grok：用户消息 / 流式输出持续中 / 静默+CPU 低→完成 / `user-form`→等待输入不误报 / **陈旧 blob 刷新 mtime 不算执行中** / 按条目时间选真正活跃会话；
 - Cursor：持续高 CPU→执行中；回落 8 秒→完成且标注「可能已完成」；
-- Antigravity：基线不通知 / `status=RUNNING`→执行中且计时从 `last_user_input_time` 起 / 过程中不重复通知 / 回到 `IDLE`→完成+1 个通知+取 transcript 末条助手回复作摘要+耗时正确 / 同一轮不重复通知 / 完成态保持后回落 / 没看到 RUNNING 的快速完成轮次补报 / 无 transcript 退回标题 / 超过新鲜窗口不补弹 / 启动时进行中→执行中且完成后通知 / 进程退出→未运行。
-- 进程辅助：`live_pids()` 按 exe 名即时查到当前进程；查询不存在的进程名返回空列表。
-- 窗口唤醒：ChatGPT 等 Electron 应用关闭到托盘后走应用激活唤醒（避免页面假死）；WorkBuddy 保持 Win32 显示路径；隐藏（`withdraw`）的主窗口识别为「关闭到托盘」、可见窗口不算。
+- Antigravity：基线不通知 / `status=RUNNING`→执行中且计时从 `last_user_input_time` 起 / 过程中不重复通知 / 回到 `IDLE`→完成+1 个通知+取 transcript 末条助手回复作摘要+耗时正确 / 同一轮不重复通知 / 完成态保持后回落 / 没看到 RUNNING 的快速完成轮次补报 / 无 transcript 退回标题 / 超过新鲜窗口不补弹 / 启动时进行中→执行中且完成后通知 / 进程退出→未运行；
+- Gemini：基线不通知 / `turn_lifecycle start`→执行中且计时从该行时间戳起 / 执行中不重复通知 / `complete`→完成+固定摘要+耗时正确 / 同一轮不重复通知 / 完成态保持后回落 / 没看到 `start` 的快速完成轮次补报 / 半行日志不误判、补齐换行后才生效 / 孤立 `complete` 不误报 / 启动时进行中→直接执行中且完成后通知 / 执行中遇到日志轮转（应用重启）收尾为完成 / 长时间等不到 `complete` 过期回落 / 进程退出→未运行；
+- 进程辅助：`live_pids()` 按 exe 名即时查到当前进程；查询不存在的进程名返回空列表；`build_providers()` 行顺序为 WorkBuddy / ChatGPT / Grok Bot / Antigravity / Gemini / Cursor。
+- 窗口唤醒：ChatGPT、Gemini 等 Electron 应用关闭到托盘后走应用激活唤醒（避免页面假死）；WorkBuddy 保持 Win32 显示路径；隐藏（`withdraw`）的主窗口识别为「关闭到托盘」、可见窗口不算。
 
-当前结果：`ALL PASS`（86 项断言）。
+当前结果：`ALL PASS`（108 项断言）。
 
 ---
 
@@ -402,7 +424,7 @@ py selftest.py                           # 离线自检
 AgentWatch/
 ├─ AgentWatch.exe        # 发布在 Releases 的成品（不在 git 里）
 ├─ agentwatch.py         # 入口：悬浮面板 / 迷你条 / 通知卡片 / 托盘 / 单实例 / 开机自启
-├─ providers.py          # ProcSampler + BaseProvider + 五个应用的 Provider
+├─ providers.py          # ProcSampler + BaseProvider + 六个应用的 Provider
 ├─ selftest.py           # 离线状态机自检（合成数据，不触碰真实应用）
 ├─ build_icon.py         # 生成 agentwatch.ico / icon-preview.png
 ├─ agentwatch.ico        # EXE 与托盘图标源文件
@@ -414,7 +436,7 @@ AgentWatch/
 └─ .gitignore            # 忽略 config.json / 日志 / 构建产物
 ```
 
-核心代码规模：`agentwatch.py` 约 44 KB、`providers.py` 约 53 KB、`selftest.py` 约 22 KB。
+核心代码规模：`agentwatch.py` 约 63 KB、`providers.py` 约 64 KB、`selftest.py` 约 32 KB。
 
 ---
 
@@ -429,8 +451,9 @@ AgentWatch/
 | Grok Bot | 1.11.3 | `sand-client-persistence` blob 结构 `schemaVersion 1` |
 | Cursor | 3.32.25 | 仅 CPU 启发式 |
 | Antigravity（Google） | 2.41.1（Antigravity Hub，语言服务器 2.35.2） | 读 `~/.gemini/antigravity` 的摘要 sqlite + brain transcript；实测一轮真实对话的 RUNNING → IDLE 迁移与摘要提取 |
+| Gemini（Google 桌面端） | 1.29.2（`app-1.29.2`，进程名 `Gemini`，日志 `logs/gemini.log`） | 读 `turn_lifecycle` 的 `start` / `complete`；按真实日志回放 13:36:43 → 13:36:52 一轮，状态与耗时一致 |
 
-应用升级后若修改了本地会话格式或进程名，需要同步调整 `providers.py` 中对应 Provider 的解析（WorkBuddy `_parse`、Codex `_parse`、Grok `_parse_file`、Cursor 阈值常量、Antigravity `_read_rows` / `_final_text`）。进程名在各类的 `proc_names` 里。
+应用升级后若修改了本地会话格式或进程名，需要同步调整 `providers.py` 中对应 Provider 的解析（WorkBuddy `_parse`、Codex `_parse`、Grok `_parse_file`、Cursor 阈值常量、Antigravity `_read_rows` / `_final_text`、Gemini `_parse_line`）。进程名在各类的 `proc_names` 里。
 
 ---
 
@@ -445,7 +468,8 @@ AgentWatch/
 
 ## 十、已知限制
 
-- **Grok Bot、Cursor 的完成属于推断**：Grok 依赖静默 10 秒 + CPU 回落；Cursor 只靠 CPU。WorkBuddy 与 ChatGPT 是事件级精确判定。
+- **Grok Bot、Cursor 的完成属于推断**：Grok 依赖静默 10 秒 + CPU 回落；Cursor 只靠 CPU。WorkBuddy、ChatGPT、Antigravity、Gemini 是事件级精确判定。
+- **Gemini 桌面端依赖主进程日志的 turn_lifecycle 行**：行里只有相位（`start` / `complete`）和时间戳，没有会话标题和回复正文，所以完成摘要固定为「本轮回复已完成」；日志格式、路径或轮转策略若被 Google 改动，需同步调整 `GeminiProvider._parse_line`（读不到日志时只显示运行/空闲，不误报）。
 - **ChatGPT 云端会话依赖桌面端内部日志与本地会话目录**：这些不是公开接口，OpenAI 更新桌面端后字段/路径可能变化（已按 26.1212 适配，并提供「日志缺失时只靠会话目录刷新报完成」的降级路径）；若未来完全改动，回退为只显示空闲、不误报。
 - **Antigravity 依赖本地摘要库与 brain transcript 的内部结构**：`conversation_summaries.db` 的 `status` / `last_user_input_time` 与 `brain/.../transcript.jsonl` 都不是公开接口，Google 更新 Antigravity 后可能变化（已按 2.41.1 适配并实测）；读不到数据库时只显示运行/空闲不误报，取不到 transcript 时退回会话标题。
 - **只跟踪每个应用当前最活跃的一个会话**：同一应用同时开多个并行会话时，只反映最近活跃的那个。

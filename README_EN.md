@@ -1,7 +1,7 @@
 # AgentWatch
 
 > A lightweight floating monitor for desktop AI agents on Windows.
-> It watches **WorkBuddy**, **ChatGPT (Codex desktop)**, **Grok Bot**, **Antigravity** and **Cursor** in real time (rows follow this order top to bottom, with Cursor at the bottom),
+> It watches **WorkBuddy**, **ChatGPT (Codex desktop)**, **Grok Bot**, **Antigravity**, **Gemini** and **Cursor** in real time (rows follow this order top to bottom, with Gemini second to last and Cursor at the bottom),
 > shows whether each one is running / idle / working, and pops up a completion toast
 > (with a one-line summary and elapsed time) the moment an agent task finishes.
 
@@ -28,6 +28,7 @@ AgentWatch does **not** hook, proxy, or modify any of the monitored apps. It is 
    - **Grok Bot**: `%APPDATA%/Grok Bot/sand-client-persistence/*.blob` — scans the `value.entries` log of the conversation with the newest *entry timestamp*, infers completion when assistant text has been quiet for ≥10 s and CPU has dropped.
    - **Cursor**: CPU-only heuristic (sustained ≥7% → working, ≤2% for 8 s → "probably done").
    - **Antigravity (Google)**: `~/.gemini/antigravity/conversation_summaries.db` table `conversation_summaries` — `status` is `CASCADE_RUN_STATUS_RUNNING`/`BUSY`/`CANCELING` while a turn runs and returns to `IDLE` when it finishes; the turn start is `last_user_input_time`; the final assistant reply is taken from `brain/<conversation_id>/.system_generated/logs/transcript.jsonl` (last `PLANNER_RESPONSE` without tool calls), falling back to the conversation title.
+   - **Gemini (Google desktop app)**: `%LOCALAPPDATA%/Google/Gemini/logs/gemini.log` — the main process logs a `[turn_lifecycle]` line when the web app reports each turn: `phase and clientTools: start` → *working* (timer starts at that UTC timestamp), `complete` → *done* (deduped by completion timestamp + turn sequence). The log carries no conversation title or reply text, so the summary is a fixed "本轮回复已完成". The log is tailed incrementally by byte offset, handling partial lines and truncation/rotation (a fresh `gemini.log` is created on every app launch; an in-flight turn at rotation time is closed as done).
 3. **State machine** — every provider outputs `off / idle / working / done`; the first poll only establishes a baseline, and each completion is de-duplicated by event ID, so old history never triggers a false toast.
 4. **UI** — a borderless always-on-top tkinter card, a system-tray icon (pystray + Pillow), and a slide-in toast at the bottom-right of the primary work area. Per-monitor DPI aware (`PER_MONITOR_DPI_AWARE`): the panel can be dragged across monitors, rescales to the target monitor's DPI while the grabbed point stays under the cursor, and snaps inside that monitor's work area on release.
 
@@ -38,7 +39,7 @@ AgentWatch does **not** hook, proxy, or modify any of the monitored apps. It is 
 3. Click a tray icon to toggle the panel; right-click it for show/hide, sound, autostart, quit.
 4. Click a row (or a toast) to open the corresponding app maximized in the foreground:
    - minimized → restored; hidden-to-tray → the Electron app is re-activated (its single-instance callback shows the existing window itself; an external `ShowWindow` leaves Chromium pages visually fine but frozen), then maximized;
-   - fully closed → launched in the background (common install paths, registry `App Paths` / uninstall `DisplayIcon`, then AppID via `shell:AppsFolder`), and maximized as soon as its window appears. Waiting happens off the UI thread.
+   - fully closed → launched in the background (common install paths — including versioned folders such as `%LOCALAPPDATA%\Google\Gemini\app-*\Gemini.exe` — registry `App Paths` / uninstall `DisplayIcon`, then AppID via `shell:AppsFolder`), and maximized as soon as its window appears. Waiting happens off the UI thread.
 
 ## Build from source
 
