@@ -665,6 +665,12 @@ try:
     _r.geometry("260x80+10+10")
     _r.update()
     check(AW._hidden_main_window([os.getpid()]) is None, "可见窗口不算「关闭到托盘」")
+    _hh = next((h for h, vis, ic, t in AW._window_candidates([os.getpid()]) if t == "AgentWatchSelftest"), None)
+    _wr = AW._window_monitor_work(_hh) if _hh else None
+    check(_wr is not None, "_window_monitor_work 能取到窗口所在显示器的工作区")
+    check(bool(_hh) and AW._move_window_to_work(_hh, _wr, maximize=True) and bool(AW.user32.IsZoomed(_hh))
+          and AW._window_monitor_work(_hh) == _wr,
+          "_move_window_to_work 把窗口放到目标显示器并最大化（唤醒后被应用搬到别的屏时挪回来）")
     _r.withdraw()
     _r.update()
     check(bool(AW._hidden_main_window([os.getpid()])), "隐藏（withdraw）的主窗口识别为「关闭到托盘」")

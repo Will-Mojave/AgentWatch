@@ -49,7 +49,7 @@ WorkBuddy 中途会输出「我先看一下……」这类过程性说明，但�
 - **界面细节**：无边框圆角卡片、置顶、可拖动并记忆位置（多显示器间可自由拖拽，跨屏自动按该屏 DPI 缩放）、执行中呼吸光环、按钮悬停高亮、每显示器 DPI 感知（本机主屏 225% / 副屏 125% 都清晰且尺寸自适应）。
 - **零侵入、纯本地**：不 hook 进程、不抓包、不上传任何数据；只读各应用自己的本地会话文件 + 进程 CPU 时间。
 - **单文件 EXE**：`AgentWatch.exe` 约 19 MB，内置 Python 运行时与依赖，用户机器无需安装 Python。
-- **单实例**：重复启动不会出现第二个面板；离线自检脚本 `selftest.py` 覆盖所有状态迁移（108 项断言）。
+- **单实例**：重复启动不会出现第二个面板；离线自检脚本 `selftest.py` 覆盖所有状态迁移（110 项断言）。
 
 ---
 
@@ -353,7 +353,8 @@ stateDiagram-v2
 
 1. 再次激活应用（exe 或 `explorer.exe shell:AppsFolder\<AppID>`），Electron 的单实例回调（`second-instance`）会自己 `show()/focus()` 已有窗口，渲染器与输入随之恢复；
 2. 轮询等待窗口自己显示出来（实测 ChatGPT 约 0.3~0.4 秒）；
-3. 再 `SW_MAXIMIZE` + 置前。2.5 秒内应用没有自己显示窗口，则退回 `focus_window` 的 Win32 显示路径。
+3. 再 `SW_MAXIMIZE` + 置前。2.5 秒内应用没有自己显示窗口，则退回 `focus_window` 的 Win32 显示路径；
+4. **唤醒后回到原来的显示器**：Gemini 桌面端在 second-instance 激活时会把主窗口搬到「鼠标光标所在显示器」（`showWindow()` 里取 `screen.getCursorScreenPoint()` → `getDisplayNearestPoint()`，与窗口当前所在显示器不同就还原、挪过去居中、更新 `windowBounds.displayId`，若原来最大化再在新屏上最大化）。点击面板时鼠标在面板所在屏上，于是从主屏关闭的 Gemini 每次都会跑到副屏全屏打开。因此 `_reactivate_worker` 在启动唤醒前先用 `_window_monitor_work()` 记下隐藏主窗口原来所在的显示器，应用显示出来后若 `_window_monitor_work()` 发现窗口换了屏，用 `_move_window_to_work()` 还原 → `SetWindowPos` 移回原显示器工作区（保留原正常尺寸居中）→ 再 `SW_MAXIMIZE` + 置前。窗口原本就在关闭时那台屏（或应用本来就原地恢复）时行为不变。
 
 **B. 窗口不在（后台已彻底关闭，或只剩托盘进程没有窗口）：启动 → 等窗口 → 最大化**
 
@@ -397,9 +398,9 @@ py selftest.py
 - Antigravity：基线不通知 / `status=RUNNING`→执行中且计时从 `last_user_input_time` 起 / 过程中不重复通知 / 回到 `IDLE`→完成+1 个通知+取 transcript 末条助手回复作摘要+耗时正确 / 同一轮不重复通知 / 完成态保持后回落 / 没看到 RUNNING 的快速完成轮次补报 / 无 transcript 退回标题 / 超过新鲜窗口不补弹 / 启动时进行中→执行中且完成后通知 / 进程退出→未运行；
 - Gemini：基线不通知 / `turn_lifecycle start`→执行中且计时从该行时间戳起 / 执行中不重复通知 / `complete`→完成+固定摘要+耗时正确 / 同一轮不重复通知 / 完成态保持后回落 / 没看到 `start` 的快速完成轮次补报 / 半行日志不误判、补齐换行后才生效 / 孤立 `complete` 不误报 / 启动时进行中→直接执行中且完成后通知 / 执行中遇到日志轮转（应用重启）收尾为完成 / 长时间等不到 `complete` 过期回落 / 进程退出→未运行；
 - 进程辅助：`live_pids()` 按 exe 名即时查到当前进程；查询不存在的进程名返回空列表；`build_providers()` 行顺序为 WorkBuddy / ChatGPT / Grok Bot / Antigravity / Gemini / Cursor。
-- 窗口唤醒：ChatGPT、Gemini 等 Electron 应用关闭到托盘后走应用激活唤醒（避免页面假死）；WorkBuddy 保持 Win32 显示路径；隐藏（`withdraw`）的主窗口识别为「关闭到托盘」、可见窗口不算。
+- 窗口唤醒：ChatGPT、Gemini 等 Electron 应用关闭到托盘后走应用激活唤醒（避免页面假死）；WorkBuddy 保持 Win32 显示路径；隐藏（`withdraw`）的主窗口识别为「关闭到托盘」、可见窗口不算；`_move_window_to_work()` 能把被唤醒后跑到别的显示器上的窗口挪回目标显示器并最大化。
 
-当前结果：`ALL PASS`（108 项断言）。
+当前结果：`ALL PASS`（110 项断言）。
 
 ---
 
@@ -470,6 +471,7 @@ AgentWatch/
 
 - **Grok Bot、Cursor 的完成属于推断**：Grok 依赖静默 10 秒 + CPU 回落；Cursor 只靠 CPU。WorkBuddy、ChatGPT、Antigravity、Gemini 是事件级精确判定。
 - **Gemini 桌面端依赖主进程日志的 turn_lifecycle 行**：行里只有相位（`start` / `complete`）和时间戳，没有会话标题和回复正文，所以完成摘要固定为「本轮回复已完成」；日志格式、路径或轮转策略若被 Google 改动，需同步调整 `GeminiProvider._parse_line`（读不到日志时只显示运行/空闲，不误报）。
+- **Gemini 桌面端重新激活时会跟随鼠标光标所在显示器**：这是应用自身行为；AgentWatch 从面板唤醒它时会记下关闭前窗口所在的显示器并把窗口挪回去（见 §5 A0 第 4 条）。若直接用桌面快捷方式再次启动 Gemini，它仍会按自己的规则把窗口放到光标所在显示器。
 - **ChatGPT 云端会话依赖桌面端内部日志与本地会话目录**：这些不是公开接口，OpenAI 更新桌面端后字段/路径可能变化（已按 26.1212 适配，并提供「日志缺失时只靠会话目录刷新报完成」的降级路径）；若未来完全改动，回退为只显示空闲、不误报。
 - **Antigravity 依赖本地摘要库与 brain transcript 的内部结构**：`conversation_summaries.db` 的 `status` / `last_user_input_time` 与 `brain/.../transcript.jsonl` 都不是公开接口，Google 更新 Antigravity 后可能变化（已按 2.41.1 适配并实测）；读不到数据库时只显示运行/空闲不误报，取不到 transcript 时退回会话标题。
 - **只跟踪每个应用当前最活跃的一个会话**：同一应用同时开多个并行会话时，只反映最近活跃的那个。

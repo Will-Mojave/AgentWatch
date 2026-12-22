@@ -271,6 +271,15 @@ try:
     user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
     user32.AttachThreadInput.restype = wt.BOOL
     user32.GetForegroundWindow.restype = wt.HWND
+    user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+    user32.MonitorFromWindow.restype = wt.HMONITOR
+    user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_int, ctypes.c_int, wt.UINT]
+    user32.SetWindowPos.restype = wt.BOOL
+    user32.GetWindowPlacement.argtypes = [wt.HWND, ctypes.c_void_p]
+    user32.GetWindowPlacement.restype = wt.BOOL
+    user32.IsZoomed.argtypes = [wt.HWND]
+    user32.IsZoomed.restype = wt.BOOL
     kernel32 = ctypes.windll.kernel32
     kernel32.GetCurrentThreadId.restype = wt.DWORD
 except Exception:
@@ -400,6 +409,66 @@ def focus_window(pids):
         except Exception:
             continue
     return False
+
+
+class _WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [
+        ("length", wt.UINT),
+        ("flags", wt.UINT),
+        ("showCmd", wt.UINT),
+        ("ptMinPosition", _POINT),
+        ("ptMaxPosition", _POINT),
+        ("rcNormalPosition", _RECT),
+    ]
+
+
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+MONITOR_DEFAULTTONEAREST = 2
+
+
+def _window_monitor_work(h):
+    """窗口当前所在显示器的工作区 (l, t, r, b)；取不到返回 None。"""
+    try:
+        hm = user32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)
+        return monitor_work(hm)
+    except Exception:
+        return None
+
+
+def _move_window_to_work(h, work, maximize=True):
+    """把窗口还原后移进 work 这台显示器的工作区（保留原正常尺寸并居中，放不下就夹进工作区），
+    再最大化。用于应用被唤醒后自己把窗口搬到了别的显示器的情况：直接 SW_MAXIMIZE 会原地
+    最大化到那台屏上去。先还原 → SetWindowPos 跨屏移动 → 再最大化，Windows 会按窗口当前
+    所在显示器最大化，跨 DPI 显示器也能落对屏。"""
+    try:
+        l, t, r, b = work
+        ww, wh = max(1, r - l), max(1, b - t)
+        nw = nh = 0
+        wp = _WINDOWPLACEMENT()
+        wp.length = ctypes.sizeof(_WINDOWPLACEMENT)
+        if user32.GetWindowPlacement(h, ctypes.byref(wp)):
+            nw = wp.rcNormalPosition.right - wp.rcNormalPosition.left
+            nh = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top
+        if nw <= 0 or nh <= 0:
+            rc = _RECT()
+            if user32.GetWindowRect(h, ctypes.byref(rc)):
+                nw, nh = rc.right - rc.left, rc.bottom - rc.top
+        nw = max(320, min(nw or 1200, ww))
+        nh = max(200, min(nh or 800, wh))
+        x = l + (ww - nw) // 2
+        y = t + (wh - nh) // 2
+        if user32.IsZoomed(h):
+            user32.ShowWindow(h, SW_RESTORE)
+            time.sleep(0.06)
+        user32.SetWindowPos(h, 0, int(x), int(y), int(nw), int(nh), SWP_NOZORDER | SWP_NOACTIVATE)
+        time.sleep(0.08)
+        if maximize:
+            user32.ShowWindow(h, SW_MAXIMIZE)
+            time.sleep(0.08)
+        return True
+    except Exception:
+        return False
 
 
 def _hidden_main_window(pids):
@@ -624,7 +693,16 @@ def _reactivate_worker(key, proc_names, pids):
     """关闭到托盘的 Electron 应用：用 Win32 ShowWindow 直接显示隐藏窗口，窗口虽然能出现，
     但 Chromium 页面会停在隐藏时的状态——画面正常，鼠标悬停/点击/滚动全无反应（假死）。
     改为「再次激活应用」：Electron 单实例回调（second-instance）会自己 show/focus 已有窗口，
-    渲染与输入随之恢复；等应用自己把窗口显示出来后再最大化并置前。"""
+    渲染与输入随之恢复；等应用自己把窗口显示出来后再最大化并置前。
+
+    另外：部分应用（实测 Gemini 桌面端）在 second-instance 激活时会把窗口搬到自己实现的
+    「鼠标光标所在显示器」；而点击 AgentWatch 时鼠标在面板那台屏上，于是从主屏关闭的 Gemini
+    会在副屏被唤醒。所以唤醒前先记下主窗口原来所在的显示器，应用显示后若发现窗口换了屏，
+    先把它挪回原显示器再最大化。"""
+    orig_work = None
+    before = _window_candidates(pids)
+    if before:
+        orig_work = _window_monitor_work(before[0][0])
     launch_app(key)
     deadline = time.time() + 2.5
     while time.time() < deadline:
@@ -635,9 +713,14 @@ def _reactivate_worker(key, proc_names, pids):
             continue
         h, vis, iconic, title = cands[0]     # 只关心主窗口候选
         if vis and not iconic:
-            time.sleep(0.20)                 # 等应用完成显示/首帧
-            user32.ShowWindow(h, SW_MAXIMIZE)
-            time.sleep(0.08)
+            time.sleep(0.20)                 # 等应用完成显示/首帧（以及它自己的重新最大化）
+            if orig_work and _window_monitor_work(h) != orig_work:
+                _move_window_to_work(h, orig_work, maximize=True)
+                if _window_monitor_work(h) != orig_work:   # 再确认一次，防止应用延迟搬回去
+                    _move_window_to_work(h, orig_work, maximize=True)
+            else:
+                user32.ShowWindow(h, SW_MAXIMIZE)
+                time.sleep(0.08)
             _bring_to_front(h)
             return
     # 应用没有自己显示窗口（没有单实例回调等）：退回 Win32 显示路径
