@@ -4,8 +4,10 @@ AgentWatch 数据采集层。
 
 为每个被监控的应用提供一个 Provider：
   - WorkBuddy  : 解析 ~/.workbuddy/projects/**/*.jsonl 会话事件流
-  - ChatGPT    : 本地 Codex 会话读 ~/.codex/sessions/**/rollout-*.jsonl 的 task_started / task_complete；
-                 桌面端 ChatGPT 模式（新版不再写 rollout）读桌面日志里本地 Work 会话路由的起止
+  - ChatGPT    : 本地 Codex 会话读 ~/.codex/sessions/**/rollout-*.jsonl 的 task_started / task_complete
+                 （并行跟踪最近多个主会话 rollout，按行增量解析；跳过 guardian_review / subagent 子会话，
+                 不只看单个最新 mtime 文件）；
+                 桌面端 ChatGPT 云端会话读桌面日志里本地 Work 会话路由的起止
                  （IAB_LIFECYCLE prepared local Work session route -> 执行中，canceled -> 结束；
                  conversationId 可能是 local-chatgpt:<uuid>、client-new-thread:<uuid> 或裸 UUID），
                  以及 ~/.codex/sqlite/codex.db 的 local_thread_catalog（完成时刷新标题与时间）
@@ -480,8 +482,15 @@ class CodexProvider(BaseProvider):
     SCAN_EVERY = 3.0
     TAIL_BYTES = 128 * 1024
     STALE_WORKING = 900
+    # 本地 rollout 选择：桌面端会为自动审批（guardian_review）另写子会话 rollout，
+    # 而且主会话大文件的 mtime 在 Windows 上可能滞后于实际写入，不能只看单个最新 mtime 文件。
+    RECENT = 8                 # 每次扫描检查 mtime 最新的若干个主会话 rollout
+    RECENT_WINDOW = 6 * 3600   # 只考虑最近这段时间修改过的 rollout
+    HEAD_BYTES = 512 * 1024    # 读取首行 session_meta 的字节上限
+    SEED_CHUNK = 256 * 1024    # 首次建立 rollout 状态时每次向前回读的字节数
+    SEED_BYTES = 4 * 1024 * 1024  # 最多向前回读这么多字节去找最后一条生命周期事件
 
-    # —— 桌面端 ChatGPT 模式（新版 26.x 起不再写 rollout）——
+    # —— 桌面端 ChatGPT 云端模式（用于不写 rollout 的云端会话）——
     CATALOG_EVERY = 1.0      # local_thread_catalog 轮询间隔
     FRESH_DONE = 30.0        # 会话更新时间在这以内才算"刚刚完成"
     DONE_HOLD = 20.0         # 完成后"已完成"状态保持时长
@@ -503,9 +512,8 @@ class CodexProvider(BaseProvider):
         super().__init__()
         self.root = os.path.join(HOME, ".codex", "sessions")
         self._next_scan = 0.0
-        self._active = None
-        self._cache_key = None
-        self._cache_parsed = None
+        self._rollouts = {}          # path -> 每个主会话 rollout 的增量解析状态（主会话可有多个窗口/会话并行）
+        self._sub_cache = {}         # path -> 是否子会话 rollout（guardian_review / subagent）
 
         if os.environ.get("AGENTWATCH_HOME"):
             local = os.path.join(HOME, "AppData", "Local")
@@ -531,44 +539,211 @@ class CodexProvider(BaseProvider):
         self._cloud_since = None
 
     # ---- 本地 Codex rollout ----
+    _TS_IN_LINE = re.compile(r'"timestamp"\s*:\s*"([^"]+)"')
+
+    def _is_subagent(self, path):
+        """读首行 session_meta：parent_thread_id / source=subagent 即为子会话。
+        桌面端自动审批（guardian_review）写的 rollout 更新更勤快，绝不能让它抢走主会话状态。"""
+        hit = self._sub_cache.get(path)
+        if hit is not None:
+            return hit
+        flag = False
+        try:
+            with open(path, "rb") as f:
+                raw = f.readline(self.HEAD_BYTES)
+            o = json.loads(raw.decode("utf-8", "ignore"))
+            if isinstance(o, dict) and o.get("type") == "session_meta":
+                pl = o.get("payload")
+                if isinstance(pl, dict):
+                    if pl.get("parent_thread_id"):
+                        flag = True
+                    src = pl.get("source")
+                    if isinstance(src, dict) and "subagent" in src:
+                        flag = True
+                    elif isinstance(src, str) and "subagent" in src:
+                        flag = True
+        except Exception:
+            pass
+        self._sub_cache[path] = flag
+        return flag
+
     def _scan(self, now):
-        best = None
+        cands = []
         try:
             for root, dirs, files in os.walk(self.root):
                 for f in files:
-                    if f.startswith("rollout-") and f.endswith(".jsonl"):
-                        p = os.path.join(root, f)
-                        try:
-                            m = os.path.getmtime(p)
-                        except OSError:
-                            continue
-                        if best is None or m > best[0]:
-                            best = (m, p)
+                    if not (f.startswith("rollout-") and f.endswith(".jsonl")):
+                        continue
+                    p = os.path.join(root, f)
+                    try:
+                        st = os.stat(p)
+                    except OSError:
+                        continue
+                    if now - st.st_mtime > self.RECENT_WINDOW and p not in self._rollouts:
+                        continue
+                    cands.append((st.st_mtime, st.st_size, p))
         except OSError:
             pass
-        self._active = best[1] if best else None
+        cands.sort(reverse=True)
+        keep = []
+        for _mt, _sz, p in cands:
+            if self._is_subagent(p):
+                continue
+            keep.append(p)
+            if len(keep) >= self.RECENT:
+                break
+        self._rollouts = {p: self._rollouts.get(p) for p in keep}
         self._next_scan = now + self.SCAN_EVERY
 
-    def _parse(self, path, mtime):
-        text = _read_tail(path, self.TAIL_BYTES)
-        for o in _iter_json_lines_back(text, 500):
-            if o.get("type") != "event_msg":
-                continue
-            pl = o.get("payload")
-            if not isinstance(pl, dict):
-                continue
-            pt = pl.get("type")
-            if pt == "task_started":
-                ts = _iso_to_ts(o.get("timestamp") or "") or mtime
-                return ("working", "start:%s" % (pl.get("turn_id") or ts), ts, None)
-            if pt == "task_complete":
-                ts = _iso_to_ts(o.get("timestamp") or "") or mtime
-                return ("done", "done:%s" % (pl.get("turn_id") or ts), ts,
-                        pl.get("last_agent_message") or "")
-            if pt == "user_message":
-                ts = _iso_to_ts(o.get("timestamp") or "") or mtime
-                return ("working", "user:%s" % ts, ts, None)
+    def _line_activity(self, line):
+        m = self._TS_IN_LINE.search(line)
+        if not m:
+            return None
+        return _iso_to_ts(m.group(1))
+
+    def _event_of_line(self, line, default_ts):
+        """返回 ("working"|"done", eid, ts, text) / ("subagent",) / None。"""
+        if "event_msg" not in line and "codex-auto-review" not in line:
+            return None
+        try:
+            o = json.loads(line)
+        except Exception:
+            return None
+        if not isinstance(o, dict) or o.get("type") != "event_msg":
+            if "codex-auto-review" in line:
+                return ("subagent",)
+            return None
+        pl = o.get("payload")
+        if not isinstance(pl, dict):
+            return None
+        pt = pl.get("type")
+        ts = _iso_to_ts(o.get("timestamp") or "") or default_ts
+        if pt == "task_started":
+            att = pl.get("turn_attribution")
+            trigger = att.get("turn_trigger") if isinstance(att, dict) else None
+            if trigger == "guardian_review":
+                return ("subagent",)
+            return ("working", "start:%s" % (pl.get("turn_id") or ts), ts, "")
+        if pt == "task_complete":
+            return ("done", "done:%s" % (pl.get("turn_id") or ts), ts,
+                    pl.get("last_agent_message") or "")
+        if pt == "user_message":
+            return ("working", "user:%s" % ts, ts, "")
         return None
+
+    def _apply_event(self, rs, ev):
+        if ev[0] == "subagent":
+            rs["subagent"] = True
+            return
+        kind, eid, ts, text = ev
+        rs["kind"] = kind
+        rs["eid"] = eid
+        rs["ts"] = ts
+        rs["text"] = text
+
+    def _apply_rollout_line(self, rs, line, default_ts):
+        if not line or '"timestamp"' not in line:
+            return
+        act = self._line_activity(line)
+        if act and (rs["activity"] is None or act > rs["activity"]):
+            rs["activity"] = act
+        ev = self._event_of_line(line, default_ts)
+        if ev:
+            self._apply_event(rs, ev)
+
+    def _seed(self, path, st, now):
+        """首次发现 rollout：从尾部向前回读，建立"最后一条生命周期事件 + 已读偏移"。"""
+        rs = {"off": st.st_size, "partial": b"", "sig": (st.st_mtime_ns, st.st_size),
+              "mtime": st.st_mtime, "changed": 0.0, "kind": None, "eid": None,
+              "ts": None, "text": "", "activity": None, "subagent": False}
+        pos = st.st_size
+        scanned = 0
+        pending = None   # 已找到的最新决定事件；若为 done，再往前确认它所属的 task_started 是否子会话
+        try:
+            with open(path, "rb") as f:
+                while (pos > 0 and scanned < self.SEED_BYTES
+                       and rs["kind"] is None and not rs["subagent"]):
+                    step = min(self.SEED_CHUNK, pos)
+                    start = pos - step
+                    f.seek(start)
+                    raw = f.read(step)
+                    lines = raw.decode("utf-8", "ignore").splitlines()
+                    if start > 0 and lines:
+                        lines = lines[1:]
+                    for line in reversed(lines):
+                        act = self._line_activity(line)
+                        if act and (rs["activity"] is None or act > rs["activity"]):
+                            rs["activity"] = act
+                        ev = self._event_of_line(line, st.st_mtime)
+                        if not ev:
+                            continue
+                        if ev[0] == "subagent":
+                            self._apply_event(rs, ev)
+                            break
+                        if pending is None:
+                            pending = ev
+                            if ev[0] == "working":
+                                self._apply_event(rs, pending)
+                                pending = None
+                                break
+                            # done：继续往前找 task_started 确认是否 guardian_review 子会话
+                            continue
+                        if ev[0] == "working" and ev[1].startswith("start:"):
+                            self._apply_event(rs, pending)
+                            pending = None
+                            break
+                    pos = start
+                    scanned += step
+                tail_start = max(0, st.st_size - self.TAIL_BYTES)
+                f.seek(tail_start)
+                tail = f.read(st.st_size - tail_start)
+            nl = tail.rfind(b"\n")
+            if nl >= 0:
+                rs["partial"] = tail[nl + 1:]
+            elif tail_start == 0:
+                rs["partial"] = tail
+        except OSError:
+            pass
+        if pending is not None and rs["kind"] is None and not rs["subagent"]:
+            self._apply_event(rs, pending)
+        # 首次建立时的"最近活动时间"不能取 now，否则启动前就异常中断的任务会被当成正在执行
+        rs["changed"] = max(st.st_mtime, rs["activity"] or 0.0)
+        return rs
+
+    def _update_file(self, path, now):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        rs = self._rollouts.get(path)
+        if rs is None:
+            rs = self._seed(path, st, now)
+            self._rollouts[path] = rs
+        sig = (st.st_mtime_ns, st.st_size)
+        rs["mtime"] = st.st_mtime
+        if sig != rs["sig"]:
+            rs["sig"] = sig
+            rs["changed"] = now
+            if st.st_size < rs["off"]:
+                rs = self._seed(path, st, now)
+                self._rollouts[path] = rs
+            elif st.st_size > rs["off"]:
+                try:
+                    with open(path, "rb") as f:
+                        f.seek(rs["off"])
+                        raw = f.read(st.st_size - rs["off"])
+                except OSError:
+                    raw = b""
+                rs["off"] = st.st_size
+                parts = (rs["partial"] + raw).split(b"\n")
+                rs["partial"] = parts.pop()
+                for rawline in parts:
+                    self._apply_rollout_line(rs, rawline.decode("utf-8", "ignore"), st.st_mtime)
+        return rs
+
+    @staticmethod
+    def _activity_of(rs):
+        return max(rs.get("activity") or 0.0, rs.get("mtime") or 0.0, rs.get("changed") or 0.0)
 
     # ---- 桌面端日志：本地 Work 会话路由的起止 ----
     def _log_dirs(self, now):
@@ -807,32 +982,43 @@ class CodexProvider(BaseProvider):
 
     # ---- 本地 Codex rollout ----
     def _poll_rollout(self, now):
-        if now >= self._next_scan or not self._active:
+        if now >= self._next_scan or not self._rollouts:
             self._scan(now)
-        if not self._active:
-            return None
-        try:
-            st = os.stat(self._active)
-        except OSError:
-            self._active = None
-            return None
-        key = (self._active, st.st_mtime_ns, st.st_size)
-        if self._cache_key != key:
-            self._cache_key = key
-            self._cache_parsed = self._parse(self._active, st.st_mtime)
-        p = self._cache_parsed
-        if not p:
-            return None
-        kind, eid, ts, text = p
-        quiet = now - st.st_mtime
-        if kind == "working":
-            if quiet > self.STALE_WORKING:
-                return {"idle_note": "上次会话未正常收尾"}
-            return {"working": ts if ts else st.st_mtime, "note": "处理中"}
-        ts2 = ts or st.st_mtime
-        if (now - ts2) <= 20:
-            return {"done": (ts2, eid, clean_summary(text), self.working_since)}
-        return {"stale_done": (eid, clean_summary(text), ts2)}
+        working = None      # (最近活动时间, since)
+        fresh_done = None   # (ts, eid, text)
+        stale_done = None   # (ts, eid, text)
+        stale_work = False
+        for path in list(self._rollouts.keys()):
+            rs = self._update_file(path, now)
+            if not rs or rs.get("subagent") or not rs.get("kind"):
+                continue
+            ts = rs.get("ts") or rs.get("mtime") or now
+            act = self._activity_of(rs)
+            if rs["kind"] == "working":
+                if now - act > self.STALE_WORKING:
+                    stale_work = True
+                    continue
+                since = ts if (ts and now - ts < 6 * 3600) else act
+                if working is None or act > working[0]:
+                    working = (act, since)
+            else:
+                item = (ts, rs["eid"], rs["text"])
+                if (now - ts) <= 20:
+                    if fresh_done is None or ts > fresh_done[0]:
+                        fresh_done = item
+                elif stale_done is None or ts > stale_done[0]:
+                    stale_done = item
+        if fresh_done:
+            ts, eid, text = fresh_done
+            return {"done": (ts, eid, clean_summary(text), self.working_since)}
+        if working:
+            return {"working": working[1], "note": "处理中"}
+        if stale_done:
+            ts, eid, text = stale_done
+            return {"stale_done": (eid, clean_summary(text), ts)}
+        if stale_work:
+            return {"idle_note": "上次会话未正常收尾"}
+        return None
 
     def _poll(self, now, proc):
         events = []

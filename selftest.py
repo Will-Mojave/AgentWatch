@@ -153,6 +153,83 @@ st, ev = cx.poll(t1 := t0 + 61, proc_cx)
 check(st["state"] == "done" and len(ev) == 1 and "4 个文件" in ev[0]["summary"], "task_complete -> done + 通知")
 check(ev and 59 < ev[0]["duration"] < 62, "耗时从 task_started 计算: %s" % (ev[0]["duration"] if ev else None))
 
+# ------------------------------------------------------------------ Codex 多会话 / guardian_review 子会话
+print("[ChatGPT / Codex 多会话与 guardian_review]")
+cx4 = P.CodexProvider()
+cx4.root = os.path.join(FAKE, "codex_multi", "sessions")
+cx4.log_base = os.path.join(FAKE, "no_logs")
+cx4.catalog_path = os.path.join(FAKE, "no_cat.db")
+m0 = t0 + 2
+day = os.path.join(cx4.root, "2026", "12", "22")
+main_roll = os.path.join(day, "rollout-2026-12-22T17-42-40-aaa-main.jsonl")
+guard_roll = os.path.join(day, "rollout-2026-12-22T15-41-33-bbb-guard.jsonl")
+jl(guard_roll, [
+    {"timestamp": iso(m0 - 3600), "type": "session_meta",
+     "payload": {"id": "guard-1", "parent_thread_id": "main-1", "source": {"subagent": {"other": "guardian"}},
+                 "cwd": "C:\\Users\\x\\AppData\\ChatGPT"}},
+    {"timestamp": iso(m0 - 3590), "type": "event_msg",
+     "payload": {"type": "task_started", "turn_id": "g1",
+                 "turn_attribution": {"turn_trigger": "guardian_review"}}},
+    {"timestamp": iso(m0 - 3580), "type": "event_msg",
+     "payload": {"type": "task_complete", "turn_id": "g1", "last_agent_message": "自动审批通过"}},
+])
+jl(main_roll, [
+    {"timestamp": iso(m0), "type": "session_meta",
+     "payload": {"id": "main-1", "source": "vscode", "originator": "Codex Desktop", "cwd": "D:\\LLM-Wiki"}},
+    {"timestamp": iso(m0), "type": "event_msg", "payload": {"type": "user_message", "message": "研究一下 AB 测试"}},
+    {"timestamp": iso(m0), "type": "event_msg",
+     "payload": {"type": "task_started", "turn_id": "mt1",
+                 "turn_attribution": {"turn_trigger": "composer"}}},
+])
+# guardian 子会话的 mtime 比主会话更新：旧版按「最新 mtime 选单个 rollout」会被它抢走
+touch_time(guard_roll, m0 + 5)
+touch_time(main_roll, m0 + 1)
+st, ev = cx4.poll(m0 + 2, proc_cx)
+check(st["state"] == "working" and not ev and st["note"] == "处理中",
+      "guardian_review 子会话 mtime 更新也不抢主会话：仍 working")
+check(st["since"] is not None and abs(st["since"] - m0) <= 1.0, "since 取主会话 task_started 时间")
+check((not cx4._is_subagent(main_roll)) and cx4._is_subagent(guard_roll),
+      "session_meta(parent_thread_id/source=subagent) 识别为子会话")
+
+# 主会话持续写工具事件、增长超过尾部窗口，但 mtime 冻结在开始时刻（Windows 大文件写缓冲滞后）
+t_tool = m0 + 10
+for i in range(260):
+    jl(main_roll, [{"timestamp": iso(t_tool + i * 0.2), "type": "response_item",
+                    "payload": {"type": "custom_tool_call", "name": "shell",
+                                "input": "x" * 600, "call_id": "c%d" % i}}], "a")
+touch_time(main_roll, m0 + 1)
+st, ev = cx4.poll(m0 + 70, proc_cx)
+check(st["state"] == "working" and not ev,
+      "文件增长而 mtime 冻结：按新写入事件时间判活，仍 working")
+
+# 主会话真正完成：摘要来自主会话，guardian 不会另发通知
+t_done = m0 + 80
+jl(main_roll, [{"timestamp": iso(t_done), "type": "event_msg",
+                "payload": {"type": "task_complete", "turn_id": "mt1",
+                            "last_agent_message": "AB 测试研究完成，已整理成报告。"}}], "a")
+st, ev = cx4.poll(t_done + 1, proc_cx)
+check(st["state"] == "done" and len(ev) == 1 and "AB 测试研究完成" in ev[0]["summary"],
+      "主会话 task_complete -> done + 通知（子会话完成不抢摘要）")
+check(ev and 78 < ev[0]["duration"] < 82, "耗时从主会话 task_started 算到完成: %s" % (ev[0]["duration"] if ev else None))
+
+# 无 session_meta 的子会话（仅 turn_attribution 标记）也不触发完成
+cx5 = P.CodexProvider()
+cx5.root = os.path.join(FAKE, "codex_multi2", "sessions")
+cx5.log_base = os.path.join(FAKE, "no_logs")
+cx5.catalog_path = os.path.join(FAKE, "no_cat.db")
+day5 = os.path.join(cx5.root, "2026", "12", "22")
+sub_roll = os.path.join(day5, "rollout-2026-12-22T18-00-00-ccc-sub.jsonl")
+jl(sub_roll, [
+    {"timestamp": iso(m0 + 100), "type": "event_msg",
+     "payload": {"type": "task_started", "turn_id": "s1",
+                 "turn_attribution": {"turn_trigger": "guardian_review"}}},
+    {"timestamp": iso(m0 + 101), "type": "event_msg",
+     "payload": {"type": "task_complete", "turn_id": "s1", "last_agent_message": "审批"}},
+])
+touch_time(sub_roll, m0 + 102)
+st, ev = cx5.poll(m0 + 103, proc_cx)
+check(st["state"] == "idle" and not ev, "仅 guardian_review 标记的子会话不误报完成")
+
 # ------------------------------------------------------------------ ChatGPT 桌面端（云端会话）
 print("[ChatGPT 桌面端：会话目录 + 桌面日志]")
 cat_path = os.path.join(FAKE, ".codex", "sqlite", "codex.db")
