@@ -1355,7 +1355,9 @@ class AntigravityProvider(BaseProvider):
 
     本地状态：`~/.gemini/antigravity/conversation_summaries.db` 表 `conversation_summaries`
     每轮对话一行，`status` 取值为 CASCADE_RUN_STATUS_*：RUNNING/BUSY/CANCELING 表示执行中，
-    回到 IDLE 即本轮完成；`last_user_input_time` 标识轮次，`last_modified_time` 为最后更新时刻。
+    回到 IDLE 且 not_fully_idle=0 才算本轮完成——等待后台任务/子智能体时 status 可能是 IDLE，
+    但 not_fully_idle=1（界面显示 "N task running"），仍须保持执行中；
+    `last_user_input_time` 标识轮次，`last_modified_time` 为最后更新时刻。
     完成的回复正文在 `brain/<conversation_id>/.system_generated/logs/transcript.jsonl` 的
     最后一条 PLANNER_RESPONSE（无 tool_calls）里，取不到时退回会话标题。
     """
@@ -1368,7 +1370,8 @@ class AntigravityProvider(BaseProvider):
     POLL_EVERY = 0.5
     FRESH_DONE = 30.0         # 完成事件超过这么久就不弹通知
     DONE_HOLD = 20.0
-    STALE_WORKING = 1800.0    # 停在执行中却长时间无更新 -> 回落空闲
+    STALE_WORKING = 1800.0    # status 一直停在 RUNNING/BUSY 却长时间无更新 -> 回落空闲
+    STALE_NOT_IDLE = 6 * 3600.0  # status=IDLE 但 not_fully_idle=1（后台任务/子智能体仍在跑）的兜底上限
 
     WORKING_STATUS = (
         "CASCADE_RUN_STATUS_RUNNING",
@@ -1403,11 +1406,12 @@ class AntigravityProvider(BaseProvider):
         except Exception:
             return None
         out = []
-        for cid, title, preview, steps, lmt, status, _nfi, lui in rows:
+        for cid, title, preview, steps, lmt, status, nfi, lui in rows:
             lmt_ts = _iso_to_ts(lmt or "")
             if not cid or not lmt_ts or lmt_ts <= 0:
                 continue
             st = (status or "").upper()
+            st_working = st in self.WORKING_STATUS
             out.append({
                 "cid": cid,
                 "title": clean_summary(title or ""),
@@ -1416,7 +1420,11 @@ class AntigravityProvider(BaseProvider):
                 "lmt": lmt_ts,
                 "lui": _iso_to_ts(lui or "") or 0.0,
                 "status": st,
-                "working": st in self.WORKING_STATUS,
+                "status_working": st_working,
+                # 后台任务/子智能体还在跑时，主状态可能已是 IDLE 但 not_fully_idle=1；
+                # Antigravity 界面仍显示 "N task running"，这里也要算执行中
+                "nfi": bool(nfi),
+                "working": st_working or bool(nfi),
             })
         return out
 
@@ -1479,7 +1487,7 @@ class AntigravityProvider(BaseProvider):
                 self._active = {"cid": w["cid"], "sig": self._sig(w),
                                 "since": w["lui"] or w["lmt"], "lmt": w["lmt"]}
                 self._working(now, self._active["since"])
-                self.note = "处理中"
+                self.note = "处理中" if w["steps"] <= 1 else "执行中"
                 return self.out(), events
             top = rows[0]
             if not self.last_summary:
@@ -1498,7 +1506,8 @@ class AntigravityProvider(BaseProvider):
                      and self._sig(working_row) == a["sig"])
             if still:
                 a["lmt"] = working_row["lmt"]
-                if now - working_row["lmt"] > self.STALE_WORKING:
+                limit = self.STALE_WORKING if working_row["status_working"] else self.STALE_NOT_IDLE
+                if now - working_row["lmt"] > limit:
                     self._active = None
                     self._idle(now, "上次会话未正常收尾")
                     return self.out(), events

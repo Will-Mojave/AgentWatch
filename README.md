@@ -49,7 +49,7 @@ WorkBuddy 中途会输出「我先看一下……」这类过程性说明，但�
 - **界面细节**：无边框圆角卡片、置顶、可拖动并记忆位置（多显示器间可自由拖拽，跨屏自动按该屏 DPI 缩放）、执行中呼吸光环、按钮悬停高亮、每显示器 DPI 感知（本机主屏 225% / 副屏 125% 都清晰且尺寸自适应）。
 - **零侵入、纯本地**：不 hook 进程、不抓包、不上传任何数据；只读各应用自己的本地会话文件 + 进程 CPU 时间。
 - **单文件 EXE**：`AgentWatch.exe` 约 19 MB，内置 Python 运行时与依赖，用户机器无需安装 Python。
-- **单实例**：重复启动不会出现第二个面板；离线自检脚本 `selftest.py` 覆盖所有状态迁移（117 项断言）。
+- **单实例**：重复启动不会出现第二个面板；离线自检脚本 `selftest.py` 覆盖所有状态迁移（128 项断言）。
 
 ---
 
@@ -160,7 +160,7 @@ flowchart LR
 | ChatGPT（Codex 桌面端） | Codex 模式：`~/.codex/sessions/**/rollout-*.jsonl`（多主会话，跳过 `session_meta.parent_thread_id` / `subagent` 子会话）；ChatGPT 模式：`%LOCALAPPDATA%/Codex/Logs/**/codex-desktop-*.log` + `~/.codex/sqlite/codex.db` | `event_msg.task_started` / `task_complete`（增量按行读取）；或日志里本地 Work 会话路由的起止 + `local_thread_catalog` 的 `source_updated_at` | ✅ 事件级，精确 |
 | Grok Bot | `%APPDATA%/Grok Bot/sand-client-persistence/*.blob`（JSON，含 `value.entries`） | 条目类型 + 条目时间戳静默 + 进程 CPU | ⚠️ 启发式 |
 | Cursor | 无本地会话可读（3.x 会话在云端） | 进程 CPU 活动 | ⚠️ 纯推断 |
-| Antigravity（Google） | `~/.gemini/antigravity/conversation_summaries.db`（表 `conversation_summaries`）+ `brain/<会话id>/.system_generated/logs/transcript.jsonl` | `status` 为 `CASCADE_RUN_STATUS_RUNNING/BUSY/CANCELING` → 执行中；回到 `IDLE` → 完成，取 transcript 末条助手回复作摘要 | ✅ 事件级，精确 |
+| Antigravity（Google） | `~/.gemini/antigravity/conversation_summaries.db`（表 `conversation_summaries`）+ `brain/<会话id>/.system_generated/logs/transcript.jsonl` | `status ∈ RUNNING/BUSY/CANCELING/PENDING`，或 `status=IDLE` 但 `not_fully_idle=1`（后台任务/子智能体仍在运行）→ 执行中；回到 `IDLE` 且 `not_fully_idle=0` → 完成，取 transcript 末条助手回复作摘要 | ✅ 事件级，精确 |
 | Gemini（Google 桌面端） | `%LOCALAPPDATA%/Google/Gemini/logs/gemini.log` | `[turn_lifecycle]` 事件：`phase and clientTools: start` → 执行中，`complete` → 完成 | ✅ 事件级，精确（摘要为固定文案） |
 
 下面逐个说明。
@@ -275,6 +275,7 @@ Antigravity 桌面端（Antigravity Hub，进程名 `Antigravity.exe`）把每�
 | --- | --- |
 | `conversation_id` | 会话 id（与 `conversations/<id>.db`、`brain/<id>/` 对应） |
 | `status` | `CASCADE_RUN_STATUS_*`：`RUNNING` / `BUSY` / `CANCELING` 表示正在执行，`IDLE` 表示空闲/本轮结束 |
+| `not_fully_idle` | `1` 表示会话尚未完全空闲：例如模型在等后台命令/子智能体跑完，此时 `status` 可能已经是 `IDLE`，但界面仍显示 `1 task running` |
 | `last_user_input_time` | 本轮用户消息时间 = **轮次起点**，也用于区分同一会话的不同轮次 |
 | `last_modified_time` | 本轮最后一次更新（完成时即回复落库时刻） |
 | `step_count` | 本轮累计步骤数（完成时通常 ≥ 2） |
@@ -284,11 +285,12 @@ Antigravity 桌面端（Antigravity Hub，进程名 `Antigravity.exe`）把每�
 
 判定规则（每 0.5 秒只读查询一次，数据库以 `mode=ro` 打开，不干扰应用写入）：
 
-1. **执行中**：取 `last_modified_time` 最新且 `status ∈ {RUNNING, BUSY, CANCELING, PENDING}` 的行 → 执行中，计时起点取该行的 `last_user_input_time`；过程中 `step_count`/`last_modified_time` 变化只刷新状态，不重复通知。
-2. **完成**：跟踪中的这一行 `status` 回到 `IDLE` → 本轮完成。`event_id = ag:<conversation_id>:<last_user_input_time>` 去重；耗时从用户输入时刻算到完成时刻。
+1. **执行中**：取 `last_modified_time` 最新、且 `status ∈ {RUNNING, BUSY, CANCELING, PENDING}` **或 `not_fully_idle=1`** 的行 → 执行中，计时起点取该行的 `last_user_input_time`；过程中 `step_count`/`last_modified_time` 变化只刷新状态，不重复通知。
+   - **为什么还要看 `not_fully_idle`**：Antigravity 把工具命令放到后台执行时，模型先输出一句中间说明（如「正在排查…马上给出根因」），summary 行的 `status` 会暂时回到 `IDLE`，但 `not_fully_idle=1`，界面仍显示 `1 task running`。旧逻辑只看 `status`，此时就误判为本轮完成并弹出中间说明当摘要；必须等 `not_fully_idle` 也归零才算真正结束。
+2. **完成**：跟踪中的这一行 `status` 回到 `IDLE` **且 `not_fully_idle=0`** → 本轮完成。`event_id = ag:<conversation_id>:<last_user_input_time>` 去重；耗时从用户输入时刻算到完成时刻。
 3. **摘要**：读取 `brain/<conversation_id>/.system_generated/logs/transcript.jsonl` 尾部，取最后一条 `source=MODEL`、`type=PLANNER_RESPONSE`、无 `tool_calls` 的 `content`（真正的最终回答；中间带工具调用的步骤与 `GENERIC` 工具结果会被跳过），用 `clean_summary()` 清洗成一行。文件缺失/尚未落盘时退回会话标题。
 4. **漏看 RUNNING 的兜底**：如果一轮对话在两次轮询之间就结束了（或只看到 `IDLE`），只要 `last_user_input_time` 变了、`step_count ≥ 2` 且 `last_modified_time` 在 30 秒内，同样计为一次完成（新出现的会话行也按这条处理）。
-5. **基线 / 过期**：启动时进行中的会话直接显示「执行中」但不通知，等它结束再通知；历史 `IDLE` 行只展示最近标题。停在 `RUNNING` 超过 30 分钟无更新则回落空闲并提示「上次会话未正常收尾」。
+5. **基线 / 过期**：启动时进行中的会话（包括 `status=IDLE` 但 `not_fully_idle=1`）直接显示「执行中」但不通知，等它结束再通知；历史 `IDLE` 且 `not_fully_idle=0` 的行只展示最近标题。停在 `RUNNING` 超过 30 分钟无更新则回落空闲并提示「上次会话未正常收尾」；只有 `not_fully_idle=1` 时兜底上限放宽到 6 小时（后台任务可能长时间运行）。
 6. 进程退出 → 未运行并清空跟踪状态，下次启动重新建立基线。
 
 #### 2.6 Gemini（Google 桌面端）—— 桌面端日志里的 turn_lifecycle 事件
@@ -330,7 +332,7 @@ stateDiagram-v2
 - **基线（`started`）**：启动后的第一次 poll 只记录现场（如果当时正在执行，就把计时起点设为进行中事件的时间），**绝不**把历史完成当新完成推通知。顺带一个体验细节：基线时若最后状态是「完成」，状态记为 `idle` 并展示摘要，而不是假装「刚刚完成」。
 - **事件去重**：每个完成都带唯一 `event_id`（WorkBuddy 消息 id / Codex `turn_id` / ChatGPT 云端会话 `会话 id + source_updated_at` / Grok 条目 id / Cursor 任务序号 / Antigravity `会话 id + last_user_input_time` / Gemini `complete 时间戳 + 轮次序号`），与 `last_event_id` 相同就不再触发；同一轮完成只弹一次。
 - **新鲜度窗口**：只有距现在足够近的完成才弹通知（WorkBuddy/Codex ≤ 20 秒，Grok ≤ 30 秒，Gemini ≤ 30 秒），避免启动或文件同步时把旧结论当新完成。
-- **过期保护**：长时间停在「进行中」但底层文件/条目早已不再更新的异常状态会自动回落为空闲并给出提示（WorkBuddy 600 秒、Codex 900 秒、Grok 300 秒 + CPU 低、Antigravity/Gemini 1800 秒）。
+- **过期保护**：长时间停在「进行中」但底层文件/条目早已不再更新的异常状态会自动回落为空闲并给出提示（WorkBuddy 600 秒、Codex 900 秒、Grok 300 秒 + CPU 低、Antigravity/Gemini 1800 秒；Antigravity 仅 `not_fully_idle=1` 的等待阶段放宽到 6 小时）。
 - **耗时计算**：`duration = 完成检测时刻 − 本轮开始时刻`（本轮 user 消息 / `task_started` / 最后 `user` 条目 / Cursor 首次高 CPU 时刻 / Antigravity `last_user_input_time` / Gemini `start` 时间戳）。
 - **摘要清洗**：`clean_summary()` 去掉代码块、Markdown 符号、链接、表格分隔行，合并换行与空白，截断到 96 字符以内。
 
@@ -404,12 +406,12 @@ py selftest.py
 - ChatGPT 桌面端（云端会话）：基线不通知 / 本地 Work 会话路由创建→执行中（计时从路由时间起）/ 仅 `captured` 绑定不算执行中 / 目录已刷新但路由未结束→收尾中不抢跑 / 路由取消→完成+清洗后的会话标题+耗时 / 不重复通知 / 完成态保持后回落 / 路由先取消目录未同步→宽限兜底完成 / `statusAfter=active-tpp-turn` 日志驱动执行中 / 启动时正在执行→回读日志尾部识别 / 新版日志的裸 UUID 与 `client-new-thread:` 路由 ID→执行中→完成 / 进程退出→未运行；
 - Grok：用户消息 / 流式输出持续中 / 静默+CPU 低→完成 / `user-form`→等待输入不误报 / **陈旧 blob 刷新 mtime 不算执行中** / 按条目时间选真正活跃会话；
 - Cursor：持续高 CPU→执行中；回落 8 秒→完成且标注「可能已完成」；
-- Antigravity：基线不通知 / `status=RUNNING`→执行中且计时从 `last_user_input_time` 起 / 过程中不重复通知 / 回到 `IDLE`→完成+1 个通知+取 transcript 末条助手回复作摘要+耗时正确 / 同一轮不重复通知 / 完成态保持后回落 / 没看到 RUNNING 的快速完成轮次补报 / 无 transcript 退回标题 / 超过新鲜窗口不补弹 / 启动时进行中→执行中且完成后通知 / 进程退出→未运行；
+- Antigravity：基线不通知 / `status=RUNNING`→执行中且计时从 `last_user_input_time` 起 / 过程中不重复通知 / 回到 `IDLE`→完成+1 个通知+取 transcript 末条助手回复作摘要+耗时正确 / 同一轮不重复通知 / 完成态保持后回落 / 没看到 RUNNING 的快速完成轮次补报 / 无 transcript 退回标题 / 超过新鲜窗口不补弹 / 启动时进行中→执行中且完成后通知 / 进程退出→未运行；后台任务场景：`status=IDLE` 但 `not_fully_idle=1` 仍执行中且计时不重置 / 等待期间 `lmt` 不更新不误判完成 / 模型输出中间说明但后台工具仍 RUNNING 不当作最终回复 / `not_fully_idle=0` 后 done+通知+最终回复摘要+耗时正确 / 启动时 `not_fully_idle=1` 直接执行中且完成后通知；
 - Gemini：基线不通知 / `turn_lifecycle start`→执行中且计时从该行时间戳起 / 执行中不重复通知 / `complete`→完成+固定摘要+耗时正确 / 同一轮不重复通知 / 完成态保持后回落 / 没看到 `start` 的快速完成轮次补报 / 半行日志不误判、补齐换行后才生效 / 孤立 `complete` 不误报 / 启动时进行中→直接执行中且完成后通知 / 执行中遇到日志轮转（应用重启）收尾为完成 / 长时间等不到 `complete` 过期回落 / 进程退出→未运行；
 - 进程辅助：`live_pids()` 按 exe 名即时查到当前进程；查询不存在的进程名返回空列表；`build_providers()` 行顺序为 WorkBuddy / ChatGPT / Grok Bot / Antigravity / Gemini / Cursor。
 - 窗口唤醒：ChatGPT、Gemini 等 Electron 应用关闭到托盘后走应用激活唤醒（避免页面假死）；WorkBuddy 保持 Win32 显示路径；隐藏（`withdraw`）的主窗口识别为「关闭到托盘」、可见窗口不算；`_move_window_to_work()` 能把被唤醒后跑到别的显示器上的窗口挪回目标显示器并最大化。
 
-当前结果：`ALL PASS`（117 项断言）。
+当前结果：`ALL PASS`（128 项断言）。
 
 ---
 
@@ -446,7 +448,7 @@ AgentWatch/
 └─ .gitignore            # 忽略 config.json / 日志 / 构建产物
 ```
 
-核心代码规模：`agentwatch.py` 约 65 KB、`providers.py` 约 71 KB、`selftest.py` 约 38 KB。
+核心代码规模：`agentwatch.py` 约 65 KB、`providers.py` 约 72 KB、`selftest.py` 约 42 KB。
 
 ---
 
@@ -460,7 +462,7 @@ AgentWatch/
 | ChatGPT（Codex 桌面端） | `OpenAI.Codex_26.1212.4238.0`（商店包，进程名 `ChatGPT`） | 双通道：Codex 模式跟踪多个主会话 rollout 的增量事件流（跳过 guardian_review 子会话）；ChatGPT 模式读桌面日志里的本地 Work 会话路由 + `sqlite/codex.db` 会话目录 |
 | Grok Bot | 1.11.3 | `sand-client-persistence` blob 结构 `schemaVersion 1` |
 | Cursor | 3.32.25 | 仅 CPU 启发式 |
-| Antigravity（Google） | 2.41.1（Antigravity Hub，语言服务器 2.35.2） | 读 `~/.gemini/antigravity` 的摘要 sqlite + brain transcript；实测一轮真实对话的 RUNNING → IDLE 迁移与摘要提取 |
+| Antigravity（Google） | 2.41.1（Antigravity Hub，语言服务器 2.35.2） | 读 `~/.gemini/antigravity` 的摘要 sqlite + brain transcript；实测一轮真实对话的 RUNNING → IDLE 迁移与摘要提取，以及 `status=IDLE + not_fully_idle=1`（`1 task running` 后台任务等待）仍判执行中 |
 | Gemini（Google 桌面端） | 1.29.2（`app-1.29.2`，进程名 `Gemini`，日志 `logs/gemini.log`） | 读 `turn_lifecycle` 的 `start` / `complete`；按真实日志回放 13:36:43 → 13:36:52 一轮，状态与耗时一致 |
 
 应用升级后若修改了本地会话格式或进程名，需要同步调整 `providers.py` 中对应 Provider 的解析（WorkBuddy `_parse`、Codex `_event_of_line` / `_seed`、Grok `_parse_file`、Cursor 阈值常量、Antigravity `_read_rows` / `_final_text`、Gemini `_parse_line`）。进程名在各类的 `proc_names` 里。
@@ -483,7 +485,7 @@ AgentWatch/
 - **Gemini 桌面端重新激活时会跟随鼠标光标所在显示器**：这是应用自身行为；AgentWatch 从面板唤醒它时会记下关闭前窗口所在的显示器并把窗口挪回去（见 §5 A0 第 4 条）。若直接用桌面快捷方式再次启动 Gemini，它仍会按自己的规则把窗口放到光标所在显示器。
 - **ChatGPT 本地 rollout 依赖会话文件里的生命周期事件（`task_started` / `task_complete`、首行 `session_meta`、`turn_attribution`）**：这些是 Codex 内部格式，升级后字段可能变化；已按 26.1212 适配，读不到时只显示空闲/历史摘要，不误报。
 - **ChatGPT 云端会话依赖桌面端内部日志与本地会话目录**：这些不是公开接口，OpenAI 更新桌面端后字段/路径可能变化（已按 26.1212 适配，并提供「日志缺失时只靠会话目录刷新报完成」的降级路径）；若未来完全改动，回退为只显示空闲、不误报。
-- **Antigravity 依赖本地摘要库与 brain transcript 的内部结构**：`conversation_summaries.db` 的 `status` / `last_user_input_time` 与 `brain/.../transcript.jsonl` 都不是公开接口，Google 更新 Antigravity 后可能变化（已按 2.41.1 适配并实测）；读不到数据库时只显示运行/空闲不误报，取不到 transcript 时退回会话标题。
+- **Antigravity 依赖本地摘要库与 brain transcript 的内部结构**：`conversation_summaries.db` 的 `status` / `not_fully_idle` / `last_user_input_time` 与 `brain/.../transcript.jsonl` 都不是公开接口，Google 更新 Antigravity 后可能变化（已按 2.41.1 适配并实测，含 `not_fully_idle` 后台任务等待场景）；读不到数据库时只显示运行/空闲不误报，取不到 transcript 时退回会话标题。
 - **只跟踪每个应用当前最活跃的一个会话**：同一应用同时开多个并行会话时，只反映最近活跃的那个。
 - **自动启动依赖已知安装位置 / 注册表 / AppID**：点击打开未运行的应用时，按常见安装路径、注册表 `App Paths` 与卸载项 `DisplayIcon`、应用 AppID 依次尝试。若应用装在非常规位置且没有注册表记录或 AppID（极少见），点击无法启动它（已在运行或托盘中的窗口不受影响，仍可恢复）。
 - **通知固定在主屏工作区右下角**（按主屏 DPI 缩放）；面板可拖到任意显示器并按该屏 DPI 自适应，位置以物理像素记录在 `config.json`。

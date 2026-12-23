@@ -524,9 +524,9 @@ def ag_iso(ts):
     return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(sec)) + ".%06d+00:00" % us
 
 
-def ag_set(cid, title, steps, lmt, status, lui, preview=None):
+def ag_set(cid, title, steps, lmt, status, lui, preview=None, nfi=0):
     con.execute("insert or replace into conversation_summaries values (?,?,?,?,?,?,?,?)",
-                (cid, title, preview if preview is not None else title, steps, ag_iso(lmt), status, 0, ag_iso(lui)))
+                (cid, title, preview if preview is not None else title, steps, ag_iso(lmt), status, nfi, ag_iso(lui)))
     con.commit()
 
 
@@ -592,6 +592,62 @@ ts_in3, ts_done3 = at0 + 70, at0 + 71
 ag_set(CID, "更新标题", 19, ts_done3, "CASCADE_RUN_STATUS_IDLE", ts_in3)
 st, ev = ag.poll(at0 + 110, proc_ag)
 check(not ev and st["state"] == "idle", "超过新鲜窗口的完成不补弹通知")
+
+# 后台任务 / 子智能体仍在跑：status 回到 IDLE，但 not_fully_idle=1（界面显示 "1 task running"）
+print("[Antigravity 后台任务]")
+ts_bg_in = at0 + 120
+ag_set(CID, "更新标题", 23, ts_bg_in, "CASCADE_RUN_STATUS_RUNNING", ts_bg_in)
+st, ev = ag.poll(ts_bg_in + 0.5, proc_ag)
+check(st["state"] == "working" and not ev, "后台任务场景：本轮开始执行")
+ts_bg_wait = at0 + 128
+ag_set(CID, "更新标题", 25, ts_bg_wait, "CASCADE_RUN_STATUS_IDLE", ts_bg_in, nfi=1)
+st, ev = ag.poll(ts_bg_wait + 0.5, proc_ag)
+check(st["state"] == "working" and not ev and st["note"] == "执行中",
+      "status=IDLE 但 not_fully_idle=1 -> 仍执行中（不误报完成）")
+check(st["since"] is not None and abs(st["since"] - ts_bg_in) < 0.5, "后台任务等待期间计时不重置")
+st, ev = ag.poll(ts_bg_wait + 12, proc_ag)
+check(st["state"] == "working" and not ev, "后台任务等待期间 lmt 不更新也不误判完成")
+ag_transcript(CID, [
+    {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+     "created_at": "2026-12-23T07:17:16Z", "content": "<USER_REQUEST>排查 404</USER_REQUEST>"},
+    {"step_index": 1, "source": "MODEL", "type": "GENERIC", "status": "RUNNING",
+     "created_at": "2026-12-23T07:19:20Z", "content": "Tool is running"},
+    {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+     "content": "正在排查，马上给出根因"},
+])
+st, ev = ag.poll(ts_bg_wait + 13, proc_ag)
+check(st["state"] == "working" and not ev, "模型已输出中间说明但后台工具仍 RUNNING -> 不当作最终回复")
+ts_bg_done = at0 + 152
+ag_transcript(CID, [
+    {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+     "created_at": "2026-12-23T07:17:16Z", "content": "<USER_REQUEST>排查 404</USER_REQUEST>"},
+    {"step_index": 1, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+     "created_at": "2026-12-23T07:19:20Z", "content": "Tool done"},
+    {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+     "content": "## 根因与永久修复\n已修复子目录 404"},
+])
+ag_set(CID, "更新标题", 27, ts_bg_done, "CASCADE_RUN_STATUS_IDLE", ts_bg_in, nfi=0)
+st, ev = ag.poll(ts_bg_done + 0.5, proc_ag)
+check(st["state"] == "done" and len(ev) == 1, "后台任务结束（not_fully_idle=0）-> done + 通知")
+check(ev and "根因与永久修复" in ev[0]["summary"], "完成后摘要取最终回复（不是中间说明）")
+check(ev and ev[0]["duration"] is not None and abs(ev[0]["duration"] - (ts_bg_done + 0.5 - ts_bg_in)) < 1.0,
+      "耗时从本轮 last_user_input_time 起算")
+st, ev = ag.poll(ts_bg_done + 30, proc_ag)
+check(st["state"] == "idle" and not ev, "后台任务完成后回落 idle")
+
+# 启动时 status=IDLE 但 not_fully_idle=1 -> 直接显示执行中（不通知），等它归零再报完成
+ag_bg = P.AntigravityProvider()
+ag_bg.base, ag_bg.db_path, ag_bg.brain_dir = ag.base, ag.db_path, ag.brain_dir
+CID3 = "33333333-2222-3333-4444-555555555555"
+ts_bg3 = at0 + 160
+ag_set(CID3, "后台任务会话", 6, ts_bg3, "CASCADE_RUN_STATUS_IDLE", ts_bg3, nfi=1)
+st, ev = ag_bg.poll(ts_bg3 + 5, proc_ag)
+check(st["state"] == "working" and not ev and abs(st["since"] - ts_bg3) < 0.5,
+      "启动时 not_fully_idle=1 -> 直接执行中且不通知")
+ag_set(CID3, "后台任务会话", 7, ts_bg3 + 9, "CASCADE_RUN_STATUS_IDLE", ts_bg3, nfi=0)
+st, ev = ag_bg.poll(ts_bg3 + 9.5, proc_ag)
+check(st["state"] == "done" and len(ev) == 1 and "后台任务会话" in ev[0]["summary"],
+      "启动时正在等后台任务的会话结束后正常通知")
 
 # 启动时正在执行 -> 直接 working；完成后照常通知
 ag2 = P.AntigravityProvider()
