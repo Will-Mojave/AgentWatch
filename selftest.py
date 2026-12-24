@@ -477,6 +477,99 @@ st, ev = gk2.poll(t0 + 40.5, proc_gk)
 check(st["state"] == "working" and not ev, "按条目时间选出真正活跃的会话（忽略 mtime 干扰）")
 check(st["since"] is not None and abs(st["since"] - (t0 + 40)) < 0.5, "执行中计时从该会话的事件时间起算")
 
+# ------------------------------------------------------------------ Grok 1.15 kblob / delegation
+print("[Grok Bot kblob / delegation]")
+gk3 = P.GrokProvider()
+gk3.dir = os.path.join(FAKE, "grok_kblob")
+kblob = os.path.join(gk3.dir, "chat.kblob")
+meta_kblob = os.path.join(gk3.dir, "meta.kblob")
+GROK_KEY = '"sand.client.slice.account.auth0%7Cuser_test.transcript.replicas.main-conversation"'
+
+
+def write_kblob_at(path, key, entries, persisted, mtime):
+    body = json.dumps({"schemaVersion": 1, "value": {"entries": entries, "persistedAt": int(persisted * 1000)}},
+                      ensure_ascii=False)
+    w(path, json.dumps(key) + "\n" + body)
+    touch_time(path, mtime)
+
+
+def write_kblob(entries, t):
+    write_kblob_at(kblob, GROK_KEY, entries, t, t)
+
+
+kb0 = t0 + 60
+ents_k = [{"kind": "message", "id": "ku1", "role": "user", "content": "清理并验证",
+           "isStreaming": False, "timestampMs": int(kb0 * 1000)}]
+write_kblob(ents_k, kb0)
+# 非会话 kblob 的 mtime 更新，也不能参与活跃会话选择。
+write_kblob_at(meta_kblob, "sand.client.slice.account.auth0%7Cuser_test.roster.last-roster", [], kb0 + 4, kb0 + 4)
+st, ev = gk3.poll(kb0 + 0.5, proc_gk)
+check(st["state"] == "working" and not ev, "新版 kblob（首行存储 key + 第二行 JSON）可读，用户消息 -> working")
+check(gk3._parse_file(meta_kblob) is None, "roster / selection / usage 等非 transcript kblob 被忽略")
+
+ents_k += [
+    {"kind": "send-message", "id": "kt1", "message": {"type": "text", "content": "好，我马上通知 @飞牛管家"},
+     "timestampMs": int((kb0 + 1) * 1000)},
+    {"kind": "message", "id": "agent-outbound-test1", "role": "assistant", "content": "请清理并验证，完成后回报",
+     "isStreaming": False, "toAgent": {"id": "sub-1", "name": "飞牛管家", "kind": "agent"},
+     "timestampMs": int((kb0 + 2) * 1000)},
+    {"kind": "send-message", "id": "kt2", "message": {"type": "text", "content": "已同步给 @飞牛管家，等它回报"},
+     "timestampMs": int((kb0 + 3) * 1000)},
+]
+write_kblob(ents_k, kb0 + 3)
+st, ev = gk3.poll(kb0 + 3.5, proc_gk)
+check(st["state"] == "working" and "等待 @飞牛管家 回报" in st["note"] and not ev,
+      "委派后的‘已同步’中间说明不抢当最终回复，保持等待子智能体")
+st, ev = gk3.poll(kb0 + 14, proc_gk)
+check(st["state"] == "working" and not ev, "委派期间中间文本静默超过 QUIET_DONE 仍不误报完成")
+st, ev = gk3.poll(kb0 + 303, proc_gk)
+check(st["state"] == "working" and not ev, "子智能体长任务超过普通 300 秒超时仍保持执行中")
+
+ents_k.append({"kind": "message", "id": "kr1", "role": "user", "content": "已清理并验证完成",
+               "fromAgent": {"id": "sub-1", "name": "飞牛管家"}, "isStreaming": False,
+               "timestampMs": int((kb0 + 304) * 1000)})
+write_kblob(ents_k, kb0 + 304)
+st, ev = gk3.poll(kb0 + 306, proc_gk)
+check(st["state"] == "working" and "子智能体已回报" in st["note"] and not ev,
+      "fromAgent 回报 -> 主智能体整理结果中，而非新用户任务")
+ents_k.append({"kind": "send-message", "id": "kfinal", "message": {"type": "text", "content": "清理和验证均已完成"},
+               "timestampMs": int((kb0 + 307) * 1000)})
+write_kblob(ents_k, kb0 + 307)
+st, ev = gk3.poll(kb0 + 308.6, proc_gk)
+check(st["state"] == "working" and not ev, "委派回报后的最终回复仍走正常静默窗口")
+st, ev = gk3.poll(kb0 + 318, proc_gk)
+check(st["state"] == "done" and len(ev) == 1 and "清理和验证" in ev[0]["summary"]
+      and ev[0]["duration"] >= 300, "最终回复 -> done + 摘要，耗时保留从本轮用户消息起算")
+st, ev = gk3.poll(kb0 + 319, proc_gk)
+check(not ev, "委派任务完成事件不重复通知")
+ents_k.append({"kind": "send-message", "id": "kwidget", "message": {"type": "widget", "widget": {
+    "prompt": "接下来选哪项？", "options": [{"label": "继续", "value": "继续"}]}},
+    "timestampMs": int((kb0 + 322) * 1000)})
+write_kblob(ents_k, kb0 + 322)
+st, ev = gk3.poll(kb0 + 323, proc_gk)
+check(st["state"] == "idle" and st["note"] == "等待你输入" and not ev,
+      "widget 选择卡片 -> idle/等待你输入")
+
+# 自动监督回报虽然也是 agent-outbound + toAgent，但不是待执行委派。
+gk4 = P.GrokProvider()
+gk4.dir = os.path.join(FAKE, "grok_supervisor")
+sup = os.path.join(gk4.dir, "sup.kblob")
+sup0 = kb0 + 330
+ents_sup = [
+    {"kind": "send-message", "id": "sup-final", "message": {"type": "text", "content": "每日资讯已投递"},
+     "timestampMs": int(sup0 * 1000)},
+    {"kind": "message", "id": "agent-outbound-supervisor", "role": "assistant",
+     "content": "监督回报：任务名「每日 AI 资讯」。结果：成功。", "isStreaming": False,
+     "toAgent": {"id": "main", "name": "Grok Bot", "kind": "agent"},
+     "timestampMs": int((sup0 + 1) * 1000)},
+]
+write_kblob_at(sup, GROK_KEY, ents_sup, sup0 + 1, sup0 + 1)
+parsed_sup = gk4._parse_file(sup)
+check(parsed_sup and parsed_sup[1][0] == "assistant_text", "监督回报型 agent-outbound 不误判为等待子智能体")
+st, ev = gk4.poll(sup0 + 12, proc_gk)
+check(st["state"] == "idle" and "每日资讯" in st["summary"] and not ev,
+      "监督回报落在最终回复之后仍按历史完成处理，不通知、不转执行中")
+
 # ------------------------------------------------------------------ Cursor
 print("[Cursor]")
 cu = P.CursorProvider()

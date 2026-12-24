@@ -11,7 +11,8 @@ AgentWatch 数据采集层。
                  （IAB_LIFECYCLE prepared local Work session route -> 执行中，canceled -> 结束；
                  conversationId 可能是 local-chatgpt:<uuid>、client-new-thread:<uuid> 或裸 UUID），
                  以及 ~/.codex/sqlite/codex.db 的 local_thread_catalog（完成时刷新标题与时间）
-  - Grok Bot   : 解析 ~/AppData/Roaming/Grok Bot/sand-client-persistence/*.blob 的 entries
+  - Grok Bot   : 解析 ~/AppData/Roaming/Grok Bot/sand-client-persistence/*.blob / *.kblob 的 entries
+                 （新版 kblob 首行为存储 key，仅读 transcript.replicas；识别主智能体委派与 fromAgent 回报）
   - Antigravity: 读 ~/.gemini/antigravity/conversation_summaries.db 的 conversation_summaries
                  （status=RUNNING/BUSY/CANCELING -> 执行中；回到 IDLE 即完成，取 brain 下的
                  transcript.jsonl 最后一条助手回复作为摘要，标题兜底）
@@ -1099,9 +1100,10 @@ class GrokProvider(BaseProvider):
     SCAN_EVERY = 2.5
     QUIET_DONE = 10.0      # 助手文本输出后静默这么久且 CPU 回落 -> 视为完成
     CPU_LOW = 0.05
-    STALE_WORKING = 300.0  # 最后一条事件这么久都没更新 -> 不再算执行中
-    STALE_TEXT = 180.0     # 文本完成后超过这么久才被看到 -> 只作历史展示，不弹通知
-    CANDIDATES = 6         # 每次扫描检查 mtime 最新的几个 blob
+    STALE_WORKING = 300.0       # 普通执行事件这么久没更新且 CPU 低 -> 不再算执行中
+    STALE_DELEGATE = 6 * 3600.0 # 子智能体可能长时间执行，等待回报的超时单独放宽
+    STALE_TEXT = 180.0          # 文本完成后超过这么久才被看到 -> 只作历史展示，不弹通知
+    CANDIDATES = 12             # mtime 候选 + 已跟踪会话，避免非会话 kblob 挤掉活跃会话
 
     def __init__(self):
         super().__init__()
@@ -1114,11 +1116,69 @@ class GrokProvider(BaseProvider):
         self._cpu_ema = 0.0
         self._turn_since = None
 
+    @staticmethod
+    def _pending_delegation(entries, before):
+        """找当前轮次里尚未收到 fromAgent 回报的委派。
+
+        before 是扫描上限（不含）。真实用户的新消息开启新一轮；子智能体的
+        role=user + fromAgent 回报不会切断本轮。只匹配同一个 toAgent/fromAgent，
+        避免其它会话或旧子会话的状态盖住主会话。
+        """
+        start = 0
+        for i in range(before - 1, -1, -1):
+            e = entries[i]
+            if (isinstance(e, dict) and e.get("kind") == "message"
+                    and e.get("role") == "user" and not isinstance(e.get("fromAgent"), dict)):
+                start = i + 1
+                break
+        for i in range(before - 1, start - 1, -1):
+            e = entries[i]
+            if not isinstance(e, dict) or e.get("kind") != "message":
+                continue
+            if not str(e.get("id") or "").startswith("agent-outbound-"):
+                continue
+            target_obj = e.get("toAgent")
+            if e.get("role") != "assistant" or not isinstance(target_obj, dict):
+                continue
+            content = str(e.get("content") or "").lstrip()
+            if content.startswith(("监督回报：", "监督回报:")):
+                continue  # 自动监督流水不是等待主智能体执行的委派
+            targets = {v for v in (target_obj.get("id"), target_obj.get("name")) if v}
+            if not targets:
+                continue
+            matched = False
+            for e2 in entries[i + 1:]:
+                if not isinstance(e2, dict) or e2.get("kind") != "message" or e2.get("role") != "user":
+                    continue
+                source = e2.get("fromAgent")
+                if not isinstance(source, dict):
+                    continue
+                sources = {v for v in (source.get("id"), source.get("name")) if v}
+                if targets & sources:
+                    matched = True
+                    break
+            if not matched:
+                return e, target_obj.get("name") or target_obj.get("id") or "子智能体"
+        return None
+
     def _parse_file(self, path):
         """返回 (last_activity_ts, decisive) 或 None。decisive = (kind, id, ts, text)。"""
         try:
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                o = json.load(f)
+            with open(path, "rb") as f:
+                raw = f.read()
+            if path.lower().endswith(".kblob"):
+                # 1.15.x：首行是 JSON 字符串存储 key，第二行起才是正文。
+                key_raw, sep, raw = raw.partition(b"\n")
+                if not sep:
+                    return None
+                try:
+                    storage_key = json.loads(key_raw.decode("utf-8-sig", "ignore").strip())
+                except Exception:
+                    storage_key = key_raw.decode("utf-8-sig", "ignore").strip().strip('"')
+                if (not isinstance(storage_key, str)
+                        or ".transcript.replicas." not in storage_key):
+                    return None  # roster / selection / usage 等不是会话
+            o = json.loads(raw.decode("utf-8-sig", "ignore"))
         except Exception:
             return None
         v = o.get("value") if isinstance(o, dict) else None
@@ -1136,8 +1196,9 @@ class GrokProvider(BaseProvider):
         if not last_ts and isinstance(v.get("persistedAt"), (int, float)):
             last_ts = v["persistedAt"] / 1000.0
 
-        # 从后往前找决定性的条目
-        for e in reversed(entries[-12:]):
+        # 从后往前找决定性的条目；中间说明前若还有未回报委派，优先保持执行中。
+        for i in range(len(entries) - 1, max(-1, len(entries) - 13), -1):
+            e = entries[i]
             if not isinstance(e, dict):
                 continue
             k = e.get("kind")
@@ -1146,9 +1207,14 @@ class GrokProvider(BaseProvider):
             if k == "message":
                 role = e.get("role")
                 if role == "user":
-                    return last_ts, ("working", e.get("id"), ts, None)
+                    kind = "agent_reply" if isinstance(e.get("fromAgent"), dict) else "working"
+                    return last_ts, (kind, e.get("id"), ts, None)
                 if role == "assistant" and e.get("isStreaming"):
                     return last_ts, ("working", e.get("id"), ts, None)
+                if str(e.get("id") or "").startswith("agent-outbound-"):
+                    pending = self._pending_delegation(entries, i + 1)
+                    if pending and pending[0] is e:
+                        return last_ts, ("delegating", e.get("id"), ts, pending[1])
                 continue
             if k == "user-attachment":
                 return last_ts, ("working", e.get("id"), ts, None)
@@ -1156,8 +1222,14 @@ class GrokProvider(BaseProvider):
                 m = e.get("message") or {}
                 mtype = m.get("type")
                 if mtype == "text":
+                    pending = self._pending_delegation(entries, i)
+                    if pending:
+                        outbound, target = pending
+                        ots = outbound.get("timestampMs")
+                        ots = ots / 1000.0 if isinstance(ots, (int, float)) else ts
+                        return last_ts, ("delegating", outbound.get("id"), ots, target)
                     return last_ts, ("assistant_text", e.get("id"), ts, m.get("content") or "")
-                if mtype in ("user-form",):
+                if mtype in ("user-form", "widget"):
                     # 往前找最近一条助手文本，作为最近结果展示
                     prev_text = None
                     for e2 in reversed(entries):
@@ -1181,7 +1253,7 @@ class GrokProvider(BaseProvider):
         try:
             with os.scandir(self.dir) as it:
                 for e in it:
-                    if not e.name.endswith(".blob"):
+                    if not e.name.lower().endswith((".blob", ".kblob")):
                         continue
                     try:
                         if not e.is_file():
@@ -1197,11 +1269,22 @@ class GrokProvider(BaseProvider):
         except OSError:
             pass
         cands.sort(reverse=True)
+        # 除了 mtime 候选，继续检查缓存中的活跃会话；非会话 kblob 后台刷新时
+        # 不应把正在执行、但 mtime 稍旧的主会话挤出观察窗口。
+        paths = [c[1] for c in cands[: self.CANDIDATES]]
+        paths.extend(p for p in self._blob_cache if p not in paths)
+        cby_path = {c[1]: c for c in cands}
         best = None  # (last_ts, path, decisive)
         new_cache = {}
-        for _mt, path, mtime_ns, size in cands[: self.CANDIDATES]:
-            ck = (mtime_ns, size)
+        for path in paths:
+            c = cby_path.get(path)
             hit = self._blob_cache.get(path)
+            if c:
+                ck = (c[2], c[3])
+            elif hit and now - hit[1] <= 24 * 3600:
+                ck = hit[0]  # 文件仍在缓存且条目新鲜，本轮未被 scandir 选中
+            else:
+                continue
             if hit and hit[0] == ck:
                 last_ts, decisive = hit[1], hit[2]
             else:
@@ -1237,14 +1320,24 @@ class GrokProvider(BaseProvider):
         age_decisive = now - (ts or last_ts)     # 决定性条目距现在
         age_activity = now - last_ts             # 会话最后活动距现在
 
-        if kind == "working":
-            if age_decisive > self.STALE_WORKING and self._cpu_ema < self.CPU_LOW:
+        if kind in ("working", "delegating", "agent_reply"):
+            stale_after = self.STALE_DELEGATE if kind == "delegating" else self.STALE_WORKING
+            if age_decisive > stale_after and self._cpu_ema < self.CPU_LOW:
                 self._idle(now, "上次任务已结束")
+                self._turn_since = None
             else:
-                since = ts if (ts and 0 <= age_decisive < 6 * 3600) else last_ts
+                event_since = ts if (ts and 0 <= age_decisive < 6 * 3600) else last_ts
+                # 委派与回报属于同一轮，不把计时起点重置到中间事件。
+                since = (self._turn_since or event_since) if kind != "working" else event_since
                 self._working(now, since)
                 self._turn_since = since
-                self.note = "处理中" if age_activity < 30 else "执行中（等待输出）"
+                if kind == "delegating":
+                    target = clean_summary(text, limit=24) or "子智能体"
+                    self.note = "等待 @%s 回报" % target
+                elif kind == "agent_reply":
+                    self.note = "子智能体已回报，整理结果中"
+                else:
+                    self.note = "处理中" if age_activity < 30 else "执行中（等待输出）"
         elif kind == "await_input":
             if text:
                 self.last_summary = clean_summary(text) or self.last_summary
